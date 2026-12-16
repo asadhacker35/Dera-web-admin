@@ -136,3 +136,58 @@ export function applyDocumentLanguage(lang) {
   document.documentElement.dir = isUrdu ? 'rtl' : 'ltr';
   document.documentElement.classList.toggle('rtl-mode', isUrdu);
 }
+
+export { escapeHtml };
+
+export function normalizePhoneDigits(raw) {
+  return String(raw || '').replace(/\D/g, '');
+}
+
+/**
+ * Renders the top sync/offline status banner with a manual Retry / Sync Now action.
+ */
+export function renderSyncBanner(el, {
+  state = 'online',
+  pendingCount = 0,
+  failedCount = 0,
+  errorMessage = '',
+  onRetry = null
+} = {}) {
+  if (!el) return;
+  if (state === 'online' && !pendingCount && !failedCount && !errorMessage) {
+    el.className = 'ds-sync-banner hidden';
+    el.innerHTML = '';
+    return;
+  }
+
+  let modeClass = 'is-syncing';
+  let text = '';
+  let btnLabel = 'Sync Now';
+
+  if (state === 'offline') {
+    modeClass = 'is-offline';
+    text = pendingCount > 0
+      ? `Offline mode — ${pendingCount} pending change(s) saved safely in durable local queue.`
+      : 'Offline mode — working from local cache. Changes will sync automatically when reconnected.';
+    btnLabel = 'Reconnect & Sync';
+  } else if (state === 'error' || failedCount > 0) {
+    modeClass = 'is-error';
+    text = errorMessage || `${failedCount} queued write(s) failed to sync. Click Retry to flush.`;
+    btnLabel = 'Retry Sync';
+  } else {
+    modeClass = 'is-syncing';
+    text = `Syncing ${pendingCount} queued operation(s)...`;
+    btnLabel = 'Sync Now';
+  }
+
+  el.className = `ds-sync-banner ${modeClass}`;
+  el.innerHTML = `
+    <span class="ds-sync-text">${escapeHtml(text)}</span>
+    <button type="button" class="btn-3d btn-neutral-3d sm ds-sync-retry-btn">${escapeHtml(btnLabel)}</button>
+  `;
+  const btn = el.querySelector('.ds-sync-retry-btn');
+  if (btn && typeof onRetry === 'function') {
+    btn.addEventListener('click', () => onRetry());
+  }
+}
+

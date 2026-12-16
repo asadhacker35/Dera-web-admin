@@ -1,3379 +1,2246 @@
 /* =========================================================
-   DERA SHANWARI — ENTERPRISE ADMIN PORTAL (js/admin.js)
-   - Preserves production Firebase project & named Firestore DB
-   - Canonical shared data contract + backward-compatible adapters
-   - Crisp Canvas-to-PNG RawBT Printing (Urdu & English)
-   - 4 Food Sections Analytics, Kitchen KDS, Riders/GPS/COD/SOS
-   - Payment Proof Review, Daily/Monthly Financial Reconciliation
-   - Server-side AI Proxy + Mandatory Action Confirmation + Audit Log
-   - Zero hardcoded delete PINs; zero browser-stored Gemini API keys
+   DERA SHANWARI RESTAURANT — OPERATIONAL TERMINAL (js/admin.js)
+   Modular Controller: Dual-Mode Firebase / Local Operational Sync,
+   Durable Offline Queue, Coalesced Focus-Preserving Render,
+   Counter + Waiter POS, KDS, Rider Terminal, Thermal Print Queue
    ========================================================= */
+
 import {
-  resolveFirebaseRuntime,
-  DEFAULT_CUSTOMER_WEBSITE_URL
+  DEFAULT_CUSTOMER_WEBSITE_URL,
+  isOwnerBootstrapEmail
 } from './shared/firebase-config.js';
-import { initFirebaseBundle } from './shared/firebase-sdk-loader.js';
+import {
+  initFirebaseBundle,
+  testFirestoreConnection,
+  OperationType,
+  handleFirestoreError
+} from './shared/firebase-sdk-loader.js';
 import {
   SCHEMA_VERSION,
-  escapeHtml,
-  toPkrInt,
-  formatPkr,
   normalizeOrder,
-  normalizeRider,
   normalizeTable,
+  normalizeRider,
   normalizeAssignment,
-  normalizeOrderStatus,
-  normalizePhoneKey,
+  normalizeDailyDeal,
+  computeOrderTotals,
   canTransitionOrder,
-  derivePaymentStatusFromAmounts,
-  buildAuditEvent,
   reconcileFinancialReport,
-  orderTypeDisplayLabel
+  formatPkr,
+  toPkrInt,
+  buildAuditEvent,
+  orderTypeDisplayLabel,
+  generateIdempotencyKey
 } from './shared/schema.js';
 import {
-  withActionLock,
-  showConfirmDialog,
-  formatAgeShort
+  escapeHtml as esc,
+  renderSyncBanner,
+  normalizePhoneDigits
 } from './shared/ui-helpers.js';
+import {
+  SyncCoordinator,
+  SYNC_BROADCAST_CHANNEL,
+  LOCAL_STORE_KEY,
+  normalizeLocationSessionCompat,
+  createSeedRestaurantData,
+  loadLocalStore,
+  saveLocalStore,
+  computeNextOrderNumber,
+  applyInventoryDelta
+} from './shared/sync-engine.js';
+import {
+  PAPER_PRESETS,
+  DEFAULT_PARCHI,
+  mergeParchiConfig,
+  renderReceiptPreviewText,
+  PrintQueueManager
+} from './shared/printer.js';
+import { renderOfflineQrSvg } from './shared/qr.js';
+import { t } from './shared/i18n.js';
+import {
+  FOOD_SECTIONS,
+  renderOverviewView,
+  renderPosView,
+  renderSectionsView,
+  renderOrdersView,
+  renderKitchenView,
+  renderRidersView,
+  renderRiderTerminalView
+} from './views/ops-views.js';
+import {
+  renderInventoryView,
+  renderMenuView,
+  renderTablesView,
+  renderParchiView,
+  renderZReportView,
+  renderAccountsView,
+  renderPermissionsView,
+  renderAiView,
+  renderAuditView,
+  renderSettingsView
+} from './views/mgmt-views.js';
 
-(() => {
-  'use strict';
+const DEFAULT_SETTINGS = {
+  restaurantName: 'Dera Shanwari Restaurant',
+  urduName: 'دیرہ شنواری ریسٹورنٹ',
+  phone: '0343-0100786',
+  address: 'Main Phalia Road, Seeray, Mandi Bahauddin',
+  businessHours: '12:00 PM - 02:00 AM',
+  defaultDeliveryFeePkr: 50,
+  taxPercent: 0,
+  paperWidthPreset: '58',
+  paperChars: 32,
+  printerEngine: 'browser_print',
+  autoPrintWebOrders: false,
+  customerAppUrl: DEFAULT_CUSTOMER_WEBSITE_URL,
+  jazzCashNumber: '0300-0100786',
+  easyPaisaNumber: '0345-0100786'
+};
 
-  const runtime = resolveFirebaseRuntime();
-  let auth = null;
-  let db = null;
-  let GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, onAuthStateChanged, signOut;
-  let collection, doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, query, limit, runTransaction, serverTimestamp;
+const NAV_ITEMS = [
+  { id: 'overview', icon: 'grid' },
+  { id: 'pos', icon: 'pos' },
+  { id: 'orders', icon: 'receipt' },
+  { id: 'kitchen', icon: 'kds' },
+  { id: 'sections', icon: 'layers' },
+  { id: 'riders', icon: 'bike' },
+  { id: 'rider_app', icon: 'mobile' },
+  { id: 'tables', icon: 'table' },
+  { id: 'menu', icon: 'menu' },
+  { id: 'inventory', icon: 'box' },
+  { id: 'parchi', icon: 'print' },
+  { id: 'zreport', icon: 'chart' },
+  { id: 'accounts', icon: 'users' },
+  { id: 'permissions', icon: 'shield' },
+  { id: 'ai', icon: 'spark' },
+  { id: 'audit', icon: 'log' },
+  { id: 'settings', icon: 'cog' }
+];
 
-  async function connectFirebaseAsync() {
-    const b = await initFirebaseBundle({ needAuth: true, needStorage: false });
-    if (!b.available) {
-      state.syncError = 'Offline: Firebase SDK unreachable';
-      updateSyncBanner();
-      return false;
+const TRACKED_COLLECTIONS = [
+  'orders', 'tables', 'menuItems', 'dailyDeals', 'waiters', 'riders',
+  'riderAssignments', 'riderSosAlerts', 'admins', 'expenses', 'inventory',
+  'auditEvents', 'customers', 'locationSharingSessions', 'restaurantSettings', 'parchiLayout'
+];
+
+// =========================================================
+// APPLICATION STATE
+// =========================================================
+const state = {
+  runtimeMode: 'idle', // idle | firebase | local
+  user: null,
+  adminDoc: null,
+  activeView: 'overview',
+  lang: localStorage.getItem('dera_lang') || 'en',
+  theme: localStorage.getItem('dera_theme') || 'light',
+  simulatedOffline: false,
+
+  orders: [],
+  menuItems: [],
+  dailyDeals: [],
+  tables: [],
+  waiters: [],
+  riders: [],
+  assignments: [],
+  riderSos: [],
+  adminsList: [],
+  expenses: [],
+  inventory: [],
+  auditEvents: [],
+  accountAuditLogs: [],
+  usersList: [],
+  customersList: [],
+  customerAddresses: [],
+  locationSessions: [],
+  staffActivities: [],
+
+  settings: { ...DEFAULT_SETTINGS },
+  parchi: mergeParchiConfig(DEFAULT_PARCHI),
+  parchiPreviewMode: 'customer',
+  printQueue: new PrintQueueManager(),
+
+  orderSearch: '',
+  orderStatusFilter: 'all',
+  menuSearch: '',
+  menuCatFilter: 'All',
+  editingMenuId: null,
+  activeFoodSection: 'pakistani',
+  sectionDateFilter: 'today',
+  reportDateFilter: 'today',
+  openingCashDrawer: Number(localStorage.getItem('dera_opening_cash')) || 10000,
+  kdsStationFilter: 'all',
+
+  accountSearch: '',
+  accountCategoryFilter: 'all',
+  accountStatusFilter: 'all',
+
+  pos: {
+    role: 'counter',
+    orderType: 'dine_in',
+    search: '',
+    category: 'All',
+    tableId: '',
+    guestCount: 2,
+    customerName: '',
+    customerPhone: '',
+    deliveryAddress: '',
+    paymentMethod: 'Cash',
+    discountPkr: 0,
+    transactionId: '',
+    note: '',
+    cart: []
+  },
+
+  riderTerminal: {
+    selectedRiderId: '',
+    nightMode: false
+  },
+
+  aiMessages: [
+    {
+      role: 'assistant',
+      text: 'Salam! Hybrid Operations Assistant ready. Ask for today sales, unpaid orders, low-stock ingredients, or pending JazzCash/EasyPaisa proofs.'
     }
-    auth = b.auth;
-    db = b.db;
-    ({ GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, onAuthStateChanged, signOut } = b.authApi);
-    ({ collection, doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, query, limit, runTransaction, serverTimestamp } = b.fs);
-    return true;
+  ],
+  pendingAiAction: null,
+
+  drawerContext: null,
+  knownOrderIds: new Set(),
+  initialOrdersLoaded: false
+};
+
+let fb = null;
+let unsubscribers = [];
+let broadcastChannel = null;
+let renderTimer = null;
+let toastTimer = null;
+let syncCoord = null;
+
+// =========================================================
+// HELPERS & FORMATTING
+// =========================================================
+const $ = (id) => document.getElementById(id);
+
+function fmtPkr(v) {
+  return formatPkr(v);
+}
+
+function fmtDateTime(val) {
+  if (!val) return '—';
+  const d = typeof val?.toDate === 'function' ? val.toDate() : new Date(val);
+  if (Number.isNaN(d.getTime())) return String(val);
+  return d.toLocaleString('en-PK', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function showToast(msg, isError = false) {
+  const el = $('toastBanner');
+  if (!el) return;
+  el.textContent = msg;
+  el.style.background = isError ? 'var(--danger)' : '#0f172a';
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+function isWithinFilter(isoOrDate, range) {
+  if (range === 'all') return true;
+  if (!isoOrDate) return true;
+  const d = typeof isoOrDate?.toDate === 'function' ? isoOrDate.toDate() : new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return true;
+  const now = new Date();
+  if (range === 'today') {
+    return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
   }
+  const diffDays = (now.getTime() - d.getTime()) / 86400000;
+  if (range === '7d') return diffDays <= 7;
+  if (range === 'month') return diffDays <= 31;
+  return true;
+}
 
-  const DEFAULT_CATEGORIES = [
-    'Deals', 'Bar B Q', 'Chicken Karahi', 'Mutton Karahi', 'Beef Karahi',
-    'Handi', 'Daal & Sabzi', 'Rice', 'Naan-Roti', 'Salad & Raita',
-    'Pizza', 'Special Pizza', 'Burgers', 'Rolls & Shawarma', 'Wings & Fries',
-    'Pasta', 'Sweets', 'Chai', 'Drinks'
-  ];
+function classifyFoodSection(name = '', category = '') {
+  const s = `${name} ${category}`.toLowerCase();
+  if (/naan|roti|kulcha|paratha|tandoor/.test(s)) return 'tandoor';
+  if (/tikka|kabab|boti|bbq|bar b q|malai|grill|sajji/.test(s)) return 'bbq';
+  if (/pizza|burger|zinger|shawarma|fries|broast|pasta|drink|lime|margarita|cola|fast/.test(s)) return 'fast_food';
+  return 'pakistani';
+}
 
-  const FOOD_SECTIONS = [
-    { id: 'tandoor', label: 'Tandoor', desc: 'Naan, Roti, Roghni Naan & Tandoori Breads' },
-    { id: 'bbq', label: 'Bar B Q', desc: 'Tikka, Malai Boti, Leg/Chest Pieces & Kabab' },
-    { id: 'fast_food', label: 'Fast Food', desc: 'Pizza, Burgers, Shawarma, Rolls, Wings & Pasta' },
-    { id: 'pakistani', label: 'Pakistani Food', desc: 'Karahi, Handi, Daal, Sabzi, Biryani & Pulao' }
-  ];
-
-  function classifyFoodSection(itemName, categoryName = '', explicitDept = '') {
-    if (explicitDept && ['tandoor', 'bbq', 'fast_food', 'pakistani'].includes(explicitDept)) return explicitDept;
-    const text = `${categoryName} ${itemName}`.toLowerCase();
-    if (text.includes('naan') || text.includes('roti') || text.includes('tandoor') || text.includes('kulcha')) return 'tandoor';
-    if (text.includes('bar b q') || text.includes('bbq') || text.includes('tikka') || text.includes('boti') || text.includes('kabab') || text.includes('leg piece') || text.includes('chest piece')) return 'bbq';
-    if (text.includes('pizza') || text.includes('burger') || text.includes('shawarma') || text.includes('roll') || text.includes('wings') || text.includes('fries') || text.includes('nuggets') || text.includes('pasta')) return 'fast_food';
-    return 'pakistani';
-  }
-
-  const NAV_MODULES = [
-    { id: 'overview', label: 'Dashboard', icon: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>' },
-    { id: 'sections', label: 'Food For Section', icon: '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>' },
-    { id: 'orders', label: 'Live Orders', icon: '<path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/>' },
-    { id: 'kitchen', label: 'Kitchen KDS', icon: '<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>' },
-    { id: 'riders', label: 'Riders & COD', icon: '<circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/>' },
-    { id: 'accounts', label: 'Accounts', icon: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>' },
-    { id: 'menu', label: 'Menu & Deals', icon: '<path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/>' },
-    { id: 'parchi', label: 'Parchi & RawBT', icon: '<polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>' },
-    { id: 'tables', label: 'Tables & QR', icon: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3z"/><path d="M18 18h3v3h-3z"/>' },
-    { id: 'zreport', label: 'Z-Report & P&L', icon: '<rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/>' },
-    { id: 'ai', label: 'AI Manager', icon: '<path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/>' },
-    { id: 'permissions', label: 'Staff & RBAC', icon: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>' },
-    { id: 'audit', label: 'Audit Log', icon: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>' },
-    { id: 'settings', label: 'Settings', icon: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>' }
-  ];
-
-  const DEFAULT_PARCHI = {
-    headerTitle: 'DERA SHANWARI',
-    headerSubtitle: 'Restaurant & Fast Food',
-    phoneOverride: '',
-    kitchenHeading: 'KITCHEN TOKEN / PARCHI',
-    topBanner: 'Bismillah-ir-Rahman-ir-Rahim',
-    preItemsNote: '',
-    postTotalNote: '',
-    urduGreeting: 'خوش آمدید - شکریہ',
-    footerMessage: 'Thank you for dining with Dera Shanwari!',
-    features: {
-      printKitchenFirst: true,
-      showHeader: true,
-      showAddress: true,
-      showPhone: true,
-      showOrderNumber: true,
-      showOrderType: true,
-      showSource: true,
-      showDateTime: true,
-      showTableGuests: true,
-      showCustomerName: true,
-      showCustomerPhone: true,
-      showDeliveryAddress: true,
-      showDishNotes: true,
-      showModifiers: true,
-      showCustomerPrices: true,
-      showKitchenPrices: false,
-      showBreakdown: true,
-      showPayment: true,
-      showRider: true,
-      showTopBanner: false,
-      showPreItemsNote: false,
-      showPostTotalNote: false,
-      showUrduGreeting: true,
-      showFooter: true
-    },
-    sectionOrder: [
-      { id: 'banner', label: 'Top Banner / Bismillah Line' },
-      { id: 'order_meta', label: 'Order #, Type, Table & Time' },
-      { id: 'customer', label: 'Customer Name, Phone & Address' },
-      { id: 'items', label: 'Ordered Items & Notes' },
-      { id: 'totals', label: 'Subtotal, Delivery, Discount & Total' },
-      { id: 'payment', label: 'Payment Method & Status' },
-      { id: 'rider', label: 'Assigned Rider Details' },
-      { id: 'footer', label: 'Post-Total Note, Urdu Greeting & Footer' }
-    ]
+function computeDepartmentBreakdown() {
+  const buckets = {
+    tandoor: { qty: 0, sales: 0, items: {}, history: [] },
+    bbq: { qty: 0, sales: 0, items: {}, history: [] },
+    fast_food: { qty: 0, sales: 0, items: {}, history: [] },
+    pakistani: { qty: 0, sales: 0, items: {}, history: [] }
   };
 
-  const PAPER_PRESETS = {
-    '58': { mm: 58, chars: 32, px: 384 },
-    '80': { mm: 80, chars: 42, px: 576 }
+  state.orders.forEach((o) => {
+    if (o.status === 'cancelled') return;
+    if (!isWithinFilter(o.createdAt, state.sectionDateFilter)) return;
+    o.items.forEach((it) => {
+      const menuMatch = state.menuItems.find((m) => m.id === it.itemId);
+      const sec = menuMatch?.department || classifyFoodSection(it.name, menuMatch?.categoryName || '');
+      const b = buckets[sec] || buckets.pakistani;
+      const lineTotal = toPkrInt(it.lineTotalPkr || it.unitPricePkr * it.quantity);
+      b.qty += Number(it.quantity) || 1;
+      b.sales += lineTotal;
+      if (!b.items[it.name]) b.items[it.name] = { qty: 0, sales: 0 };
+      b.items[it.name].qty += Number(it.quantity) || 1;
+      b.items[it.name].sales += lineTotal;
+      b.history.push({
+        orderNumber: o.orderNumber,
+        itemName: it.name + (it.variantName ? ` (${it.variantName})` : ''),
+        qty: it.quantity,
+        target: o.tableLabel || o.customerName || 'Walk-in',
+        total: lineTotal,
+        time: fmtDateTime(o.createdAt)
+      });
+    });
+  });
+
+  return buckets;
+}
+
+function buildUnifiedAccountsDirectory() {
+  const map = new Map();
+  const add = (key, rec) => {
+    const prev = map.get(key) || { key, id: rec.id, name: 'Unnamed', role: 'customer', category: 'customer', email: '', phone: '', status: 'active', orderCount: 0, sourceCollection: '' };
+    map.set(key, { ...prev, ...rec });
   };
 
-  // Clear any legacy client-side Gemini API key that previous versions may have saved in localStorage
-  try { localStorage.removeItem('dera_gemini_api_key_v1'); } catch (_) {}
+  state.adminsList.forEach((a) => add(`admin_${a.id}`, {
+    id: a.id, name: a.name || a.email || 'Admin', role: a.role || 'admin', category: 'admin',
+    email: a.email || '', phone: a.phone || '', status: a.blocked ? 'blocked' : 'active', sourceCollection: 'admins'
+  }));
+  state.waiters.forEach((w) => add(`staff_${w.id}`, {
+    id: w.id, name: w.name || w.email || 'Staff', role: w.role || 'waiter', category: 'staff',
+    email: w.email || '', phone: w.phone || '', status: (w.approvalStatus || w.status) === 'approved' ? 'active' : (w.approvalStatus === 'pending' ? 'pending' : 'blocked'), sourceCollection: 'waiters'
+  }));
+  state.riders.forEach((r) => add(`rider_${r.id}`, {
+    id: r.id, name: r.name || 'Rider', role: 'rider', category: 'rider',
+    email: r.email || '', phone: r.phone || '', status: r.approvalStatus === 'approved' ? 'active' : (r.approvalStatus === 'pending' ? 'pending' : 'blocked'), sourceCollection: 'riders'
+  }));
+  state.customersList.forEach((c) => add(`cust_${c.id}`, {
+    id: c.id, name: c.displayName || c.name || 'Customer', role: 'customer', category: 'customer',
+    email: c.email || '', phone: c.phone || '', status: c.status || 'active', orderCount: c.totalCompletedOrders || 0, sourceCollection: 'customers'
+  }));
 
-  const state = {
-    user: null,
-    adminProfile: null,
-    activeModule: 'overview',
-    activeFoodSection: 'tandoor',
-    sectionDateFilter: 'today',
-    reportRange: 'today', // today | 7d | month | all
-    orderStatusFilter: 'all',
-    orderSearch: '',
-    customCategories: JSON.parse(localStorage.getItem('dera_custom_cats_v1') || '[]'),
-    editingMenuId: null,
-    menuSearch: '',
-    menuCatFilter: 'All',
-    draftImageDataUrl: '',
-    draftVariants: [
-      { name: 'Full', pricePkr: '' },
-      { name: 'Half', pricePkr: '' }
+  // Also count orders per customer phone
+  for (const acc of map.values()) {
+    if (acc.category === 'customer' && acc.phone) {
+      const digits = normalizePhoneDigits(acc.phone);
+      const count = state.orders.filter((o) => normalizePhoneDigits(o.customerPhone) === digits).length;
+      if (count > acc.orderCount) acc.orderCount = count;
+    }
+  }
+  return [...map.values()];
+}
+
+function getSampleOrder() {
+  return state.orders[0] || normalizeOrder('sample_1001', {
+    orderNumber: 'DS-1001',
+    orderType: 'dine_in',
+    channel: 'counter_pos',
+    tableLabel: 'Table 2',
+    guestCount: 4,
+    customerName: 'Sample Guest',
+    customerPhone: '0300-1234567',
+    paymentMethod: 'Cash',
+    paymentStatus: 'paid',
+    items: [
+      { itemId: 'i1', name: 'Mutton Shanwari Karahi', variantName: 'Full (1 kg)', unitPricePkr: 3600, quantity: 1 },
+      { itemId: 'i2', name: 'Roghni Naan', unitPricePkr: 90, quantity: 4 }
     ],
-    previewSlipType: 'customer',
-    openingCashDrawer: toPkrInt(localStorage.getItem('dera_opening_cash_v1') || 5000),
-    autoPrintedOrderIds: new Set(JSON.parse(localStorage.getItem('dera_autoprinted_ids_v1') || '[]')),
+    subtotalPkr: 3960,
+    totalPkr: 3960
+  });
+}
 
-    orders: [],
-    menuItems: [],
-    tables: [],
-    waiters: [],
-    riders: [],
-    assignments: [],
-    riderSos: [],
-    adminsList: [],
-    expenses: [],
-    auditEvents: [],
-    usersList: [],
-    customersList: [],
-    customerAddresses: [],
-    locationSessions: [],
-    accountAuditLogs: [],
-    staffActivities: [],
-    dailyDeals: [],
-    accountCategory: 'all',
-    accountSearch: '',
-    selectedAccountUid: null,
-
-    dataLoaded: false,
-    lastSyncAt: 0,
-    syncError: '',
-
-    settings: {
-      id: 'default',
-      name: 'Dera Shanwari seeray',
-      urduName: 'دیرہ شنواری',
-      phone: '0343-0100786',
-      officialWhatsApp: '03430100786',
-      easypaisaNumber: '0343-0100786',
-      easypaisaTitle: 'Dera Shanwari Restaurant',
-      jazzcashNumber: '0343-0100786',
-      jazzcashTitle: 'Dera Shanwari Restaurant',
-      openingTime: '12:00',
-      closingTime: '02:00',
-      openingHours: '12:00 PM - 02:00 AM',
-      address: 'Seeray, Mandi Bahauddin',
-      defaultDeliveryFeePkr: 50,
-      taxPercent: 0,
-      paperWidthPreset: localStorage.getItem('dera_admin_paper_preset') || '58',
-      paperMm: Number(localStorage.getItem('dera_admin_paper_mm')) || 58,
-      paperChars: Number(localStorage.getItem('dera_admin_paper_chars')) || 32,
-      printerEngine: localStorage.getItem('dera_admin_printer_engine') || 'rawbt_image',
-      autoPrintWebOrders: true,
-      dailyClosingTime: '02:30',
-      customerWebsiteUrl: DEFAULT_CUSTOMER_WEBSITE_URL,
-      aiBackendEndpoint: localStorage.getItem('dera_ai_backend_url_v2') || (runtime.functionsBaseUrl ? `${runtime.functionsBaseUrl}/aiOperationsManager` : ''),
-      aiModel: localStorage.getItem('dera_gemini_model_v1') || 'gemini-2.5-flash'
-    },
-    parchi: JSON.parse(localStorage.getItem('dera_parchi_layout_v1') || 'null') || structuredClone(DEFAULT_PARCHI),
-
-    pendingAiAction: null,
-    aiChat: [
-      {
-        role: 'bot',
-        text: 'Assalam-o-Alaikum! Main Dera Shanwari ka Personal AI Operations Manager hoon.\n• Sensitive actions (Rider/Staff suspend ya approve) hamesha aap ki confirmation aur Audit Log ke baad hi execute honge.\n• Aap pooch sakte hain: "Aaj Tandoor aur Bar B Q kitna sale hua?", "Aaj ki daily report PDF bana do", ya "Usman Rider suspend kar do".'
-      }
-    ],
-    aiLoading: false
+// =========================================================
+// SYNC COORDINATOR & DURABLE MUTATION EXECUTOR
+// =========================================================
+function persistLocalStateAndBroadcast() {
+  if (state.runtimeMode !== 'local') return;
+  const snap = {
+    orders: state.orders,
+    menuItems: state.menuItems,
+    dailyDeals: state.dailyDeals,
+    tables: state.tables,
+    waiters: state.waiters,
+    riders: state.riders,
+    assignments: state.assignments,
+    riderSos: state.riderSos,
+    adminsList: state.adminsList,
+    expenses: state.expenses,
+    inventory: state.inventory,
+    auditEvents: state.auditEvents,
+    accountAuditLogs: state.accountAuditLogs,
+    usersList: state.usersList,
+    customersList: state.customersList,
+    customerAddresses: state.customerAddresses,
+    locationSessions: state.locationSessions,
+    staffActivities: state.staffActivities,
+    settings: state.settings,
+    parchi: state.parchi
   };
-
-  let unsubs = [];
-  const $ = (id) => document.getElementById(id);
-  const esc = escapeHtml;
-  const fmtPkr = formatPkr;
-
-  function showToast(msg, isError = false) {
-    const el = $('toastBanner');
-    if (!el) return;
-    el.textContent = msg;
-    el.style.borderColor = isError ? '#ef4444' : '';
-    el.classList.remove('hidden');
-    clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.add('hidden'), isError ? 4200 : 2800);
+  saveLocalStore(snap);
+  if (broadcastChannel) {
+    try { broadcastChannel.postMessage({ type: 'SYNC_SNAPSHOT', at: Date.now() }); } catch (_) {}
   }
+}
 
-  function updateSyncBanner() {
-    const banner = $('syncStatusBanner');
-    const dot = $('syncIndicatorDot');
-    const txt = $('syncStatusText');
-    const online = navigator.onLine;
+function hydrateFromLocalSnapshot(snap) {
+  state.orders = (snap.orders || []).map((o) => normalizeOrder(o.id, o));
+  state.menuItems = snap.menuItems || [];
+  state.dailyDeals = (snap.dailyDeals || []).map((d) => normalizeDailyDeal(d.id, d));
+  state.tables = (snap.tables || []).map((tb) => normalizeTable(tb.id, tb));
+  state.waiters = snap.waiters || [];
+  state.riders = (snap.riders || []).map((r) => normalizeRider(r.id, r));
+  state.assignments = (snap.assignments || []).map((a) => normalizeAssignment(a.id, a));
+  state.riderSos = snap.riderSos || [];
+  state.adminsList = snap.adminsList || [];
+  state.expenses = snap.expenses || [];
+  state.inventory = snap.inventory || [];
+  state.auditEvents = snap.auditEvents || [];
+  state.accountAuditLogs = snap.accountAuditLogs || [];
+  state.usersList = snap.usersList || [];
+  state.customersList = snap.customersList || [];
+  state.customerAddresses = snap.customerAddresses || [];
+  state.locationSessions = (snap.locationSessions || []).map((l) => normalizeLocationSessionCompat(l.id, l));
+  state.staffActivities = snap.staffActivities || [];
+  if (snap.settings) state.settings = { ...DEFAULT_SETTINGS, ...snap.settings };
+  if (snap.parchi) state.parchi = mergeParchiConfig(snap.parchi);
+}
 
-    if (dot) dot.className = `sync-dot ${online && !state.syncError ? 'online' : 'offline'}`;
-    if (txt) {
-      if (!online) txt.textContent = 'Offline Mode';
-      else if (state.syncError) txt.textContent = 'Sync Error';
-      else if (state.lastSyncAt) txt.textContent = `Synced ${formatAgeShort(Date.now() - state.lastSyncAt)}`;
-      else txt.textContent = 'Connecting...';
-    }
+function addLocalAudit(actionType, targetCollection, targetId, summary) {
+  const ev = buildAuditEvent({
+    actionType,
+    actorUid: state.user?.uid || 'owner_local_admin',
+    actorName: state.adminDoc?.name || state.user?.displayName || 'Admin',
+    actorRole: state.adminDoc?.role || 'owner',
+    targetCollection,
+    targetId,
+    summary
+  });
+  state.auditEvents.unshift({ id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, ...ev });
+  if (state.auditEvents.length > 200) state.auditEvents.length = 200;
+}
 
-    if (!banner) return;
-    const msgs = [];
-    if (runtime.mode !== 'production') {
-      msgs.push(`ENVIRONMENT: ${runtime.mode.toUpperCase()} (${runtime.config.projectId})`);
-    }
-    if (!online) {
-      msgs.push('Offline — live updates paused. Changes require network connectivity.');
-    } else if (state.syncError) {
-      msgs.push(`Sync warning: ${state.syncError}`);
-    } else if (state.lastSyncAt && Date.now() - state.lastSyncAt > 180000) {
-      msgs.push(`Data may be stale (last update ${formatAgeShort(Date.now() - state.lastSyncAt)}).`);
-    }
+async function applyMutationLocally(entry) {
+  const { type, entityId, payload } = entry;
+  const nowIso = new Date().toISOString();
 
-    if (!msgs.length) {
-      banner.classList.add('hidden');
-      banner.innerHTML = '';
-    } else {
-      banner.classList.remove('hidden');
-      banner.classList.toggle('has-failed', Boolean(state.syncError || !online));
-      banner.classList.toggle('env-banner', runtime.mode !== 'production' && online && !state.syncError);
-      banner.innerHTML = `<span>${esc(msgs.join(' • '))}</span>`;
-    }
-  }
-
-  async function logAudit(params) {
-    if (!state.user) return;
-    const ev = buildAuditEvent({
-      actorUid: state.user.uid,
-      actorName: state.adminProfile?.name || state.user.displayName || state.user.email || 'Admin',
-      actorRole: 'admin',
-      serverTimestampFn: serverTimestamp,
-      ...params
-    });
-    try {
-      await setDoc(doc(db, 'auditEvents', ev.id), ev);
-    } catch (err) {
-      console.error('Audit log write failed:', err);
-      showToast('Warning: audit event could not be recorded (' + (err.message || 'error') + ')', true);
-    }
-  }
-
-  async function logAccountAudit({ targetUid, action, reason = '', before = null, after = null, summary = '' }) {
-    if (!state.user) return;
-    const logId = `acct_audit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const entry = {
-      id: logId,
-      adminUid: state.user.uid,
-      adminName: state.adminProfile?.name || state.user.displayName || state.user.email || 'Admin',
-      targetUid: String(targetUid || ''),
-      action: String(action || 'ACCOUNT_UPDATED'),
-      reason: String(reason || ''),
-      before: before || null,
-      after: after || null,
-      summary: summary || `${action} on ${targetUid}`,
-      timestamp: serverTimestamp(),
-      clientTimestamp: new Date().toISOString()
-    };
-    try {
-      await setDoc(doc(db, 'accountAuditLogs', logId), entry);
-    } catch (err) {
-      console.warn('accountAuditLogs write warning:', err.message);
-    }
-    await logAudit({
-      actionType: action,
-      targetCollection: 'users',
-      targetId: targetUid,
-      summary: entry.summary,
-      before,
-      after
-    });
-  }
-
-  function buildUnifiedAccountsList() {
-    const map = new Map();
-    const upsert = (uid, patch) => {
-      if (!uid) return;
-      const prev = map.get(uid) || {
-        uid,
-        name: 'Unnamed Account',
-        photoUrl: '',
-        phone: '',
-        email: '',
-        role: 'customer',
-        status: 'active',
-        blocked: false,
-        isOnline: false,
-        createdAt: '',
-        lastActivityAt: '',
-        permissions: {},
-        sourceCollection: 'users',
-        completedOrdersCount: 0,
-        bike: ''
-      };
-      map.set(uid, {
-        ...prev,
-        ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined && v !== null && v !== '')),
-        blocked: patch.blocked !== undefined ? Boolean(patch.blocked) : prev.blocked,
-        isOnline: patch.isOnline !== undefined ? Boolean(patch.isOnline) : prev.isOnline,
-        permissions: { ...(prev.permissions || {}), ...(patch.permissions || {}) }
-      });
-    };
-
-    state.usersList.forEach((u) => {
-      const st = u.blocked ? 'blocked' : String(u.status || 'active').toLowerCase();
-      upsert(u.uid || u.id, {
-        name: u.displayName || u.name,
-        photoUrl: u.photoUrl || u.photoURL,
-        phone: u.phone,
-        email: u.email,
-        role: String(u.role || 'customer').toLowerCase(),
-        status: st,
-        blocked: Boolean(u.blocked || st === 'blocked'),
-        createdAt: u.createdAt,
-        lastActivityAt: u.lastLoginAt || u.updatedAt,
-        permissions: u.permissions || {},
-        sourceCollection: 'users'
-      });
-    });
-
-    state.customersList.forEach((c) => {
-      const uid = c.uid || c.id;
-      upsert(uid, {
-        name: c.displayName || c.name || 'Customer',
-        photoUrl: c.photoUrl || c.photoURL || '',
-        phone: c.phone || '',
-        email: c.email || '',
-        role: 'customer',
-        status: c.blocked ? 'blocked' : String(c.status || 'active').toLowerCase(),
-        blocked: Boolean(c.blocked || c.status === 'blocked'),
-        createdAt: c.createdAt || c.firstOrderAt || '',
-        lastActivityAt: c.lastOrderAt || c.updatedAt || '',
-        completedOrdersCount: Number(c.totalCompletedOrders || c.completedOrdersCount || 0),
-        sourceCollection: 'customers'
-      });
-    });
-
-    state.waiters.forEach((w) => {
-      const roleVal = String(w.role || 'waiter').toLowerCase();
-      const role = (roleVal === 'counter' || roleVal === 'cashier') ? 'counter' : 'waiter';
-      const st = w.blocked ? 'blocked' : String(w.approvalStatus || w.status || 'pending').toLowerCase();
-      upsert(w.uid || w.id, {
-        name: w.name || 'Staff Member',
-        photoUrl: w.photoUrl || '',
-        phone: w.phone || '',
-        email: w.email || '',
-        role,
-        status: st,
-        blocked: Boolean(w.blocked || st === 'blocked'),
-        isOnline: Boolean(w.isOnline),
-        createdAt: w.createdAt || '',
-        lastActivityAt: w.lastSeenAt || w.updatedAt || '',
-        permissions: w.permissions || {},
-        sourceCollection: 'waiters'
-      });
-    });
-
-    state.riders.forEach((r) => {
-      const st = r.blocked ? 'blocked' : String(r.approvalStatus || r.status || 'pending').toLowerCase();
-      upsert(r.uid || r.id, {
-        name: r.name || 'Rider',
-        photoUrl: r.photoUrl || '',
-        phone: r.phone || '',
-        email: r.email || '',
-        role: 'rider',
-        status: st,
-        blocked: Boolean(r.blocked || st === 'blocked'),
-        isOnline: Boolean(r.isOnline),
-        bike: r.bike || '',
-        createdAt: r.createdAt || '',
-        lastActivityAt: r.lastSeenAt || r.updatedAt || '',
-        sourceCollection: 'riders'
-      });
-    });
-
-    state.adminsList.forEach((a) => {
-      const st = a.blocked ? 'blocked' : (a.active === false ? 'suspended' : 'active');
-      upsert(a.uid || a.id, {
-        name: a.name || 'Admin',
-        photoUrl: a.photoUrl || '',
-        phone: a.phone || '',
-        email: a.email || '',
-        role: 'admin',
-        status: st,
-        blocked: Boolean(a.blocked),
-        createdAt: a.createdAt || '',
-        lastActivityAt: a.updatedAt || '',
-        sourceCollection: 'admins'
-      });
-    });
-
-    // Attach active live location sessions & computed completed order counts
-    const activeLocMap = new Map();
-    state.locationSessions.forEach((s) => {
-      if (s.isActive && s.ownerUid) activeLocMap.set(s.ownerUid, s);
-    });
-
-    return [...map.values()].map((acct) => {
-      const phoneKey = normalizePhoneKey(acct.phone);
-      const custCompleted = acct.role === 'customer'
-        ? state.orders.filter((o) => o.status === 'completed' && ((o.customerUid && o.customerUid === acct.uid) || (phoneKey && normalizePhoneKey(o.customerPhone) === phoneKey))).length
-        : 0;
-      return {
-        ...acct,
-        completedOrdersCount: Math.max(Number(acct.completedOrdersCount || 0), custCompleted),
-        liveLocationSession: activeLocMap.get(acct.uid) || null
-      };
-    }).sort((a, b) => String(b.lastActivityAt || b.createdAt || '').localeCompare(String(a.lastActivityAt || a.createdAt || '')));
-  }
-
-  function formatTime12h(hhmm) {
-    if (!hhmm || !hhmm.includes(':')) return hhmm || '';
-    const [hStr, mStr] = hhmm.split(':');
-    let h = Number(hStr);
-    const ampm = h >= 12 ? 'PM' : 'AM';
-    h = h % 12 || 12;
-    return `${String(h).padStart(2, '0')}:${mStr} ${ampm}`;
-  }
-
-  function updateHeaderBranding() {
-    $('sidebarBrandTitle').textContent = state.settings.name || 'Dera Shanwari';
-    $('sidebarBrandUrdu').textContent = state.settings.urduName || 'دیرہ شنواری';
-    $('storeHoursText').textContent = state.settings.openingHours || `${formatTime12h(state.settings.openingTime)} - ${formatTime12h(state.settings.closingTime)}`;
-  }
-
-  function isWithinFilter(iso, mode) {
-    if (mode === 'all' || !iso) return true;
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return true;
-    const now = new Date();
-    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    if (mode === 'today') return d.getTime() >= startToday;
-    if (mode === '7d') return d.getTime() >= startToday - 7 * 86400000;
-    if (mode === 'month') {
-      const startMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-      return d.getTime() >= startMonth;
-    }
-    return true;
-  }
-
-  // ---------------- CRISP BITMAP PNG RAWBT PRINTING ----------------
-  function padLine(left, right, width) {
-    const l = String(left), r = String(right);
-    const clip = l.slice(0, Math.max(4, width - r.length - 1));
-    return clip + ' '.repeat(Math.max(1, width - clip.length - r.length)) + r;
-  }
-
-  function centerLine(txt, width) {
-    const s = String(txt || '');
-    if (s.length >= width) return s.slice(0, width);
-    return ' '.repeat(Math.floor((width - s.length) / 2)) + s;
-  }
-
-  function buildCleanReceiptLines(rawOrder, slipType = 'customer') {
-    const order = normalizeOrder(rawOrder.id, rawOrder);
-    const w = state.settings.paperChars || 32;
-    const sep = '-'.repeat(w);
-    const p = state.parchi;
-    const f = p.features;
-    const isKitchen = slipType === 'kitchen';
-    const items = order.items;
-    const out = [];
-
-    const pushSec = (secId) => {
-      if (secId === 'banner' && f.showTopBanner && p.topBanner) {
-        out.push({ text: p.topBanner, align: 'center', bold: true });
-        out.push({ text: sep, align: 'left' });
-      } else if (secId === 'order_meta') {
-        if (f.showHeader) {
-          out.push({ text: p.headerTitle || 'DERA SHANWARI', align: 'center', bold: true, size: 1.25 });
-          if (p.headerSubtitle) out.push({ text: p.headerSubtitle, align: 'center' });
-          if (state.settings.urduName) out.push({ text: state.settings.urduName, align: 'center', bold: true, urdu: true });
-          if (f.showAddress && state.settings.address) out.push({ text: state.settings.address, align: 'center' });
-          const tel = p.phoneOverride || state.settings.phone;
-          if (f.showPhone && tel) out.push({ text: `Tel: ${tel}`, align: 'center' });
-          out.push({ text: sep, align: 'left' });
+  switch (type) {
+    case 'CREATE_ORDER': {
+      const existing = state.orders.find((o) => o.id === entityId || (payload.idempotencyKey && o.idempotencyKey === payload.idempotencyKey));
+      if (!existing) {
+        const order = normalizeOrder(entityId, { ...payload, createdAt: payload.createdAt || nowIso, updatedAt: nowIso });
+        state.orders.unshift(order);
+        if (order.tableId) {
+          state.tables = state.tables.map((tb) => tb.id === order.tableId
+            ? normalizeTable(tb.id, { ...tb, status: 'occupied', activeOrderId: order.id, guestCount: order.guestCount, occupiedAt: nowIso, updatedAt: nowIso })
+            : tb);
         }
-        out.push({ text: isKitchen ? (p.kitchenHeading || 'KITCHEN TOKEN / PARCHI') : 'CUSTOMER RECEIPT', align: 'center', bold: true });
-        out.push({ text: sep, align: 'left' });
-        const oId = f.showOrderNumber ? `Order: ${order.orderNumber}` : '';
-        const oTp = f.showOrderType ? orderTypeDisplayLabel(order.orderType).toUpperCase() : '';
-        if (oId || oTp) out.push({ text: padLine(oId, oTp, w), align: 'left', bold: true });
-        if (f.showSource && order.channel) out.push({ text: `Channel: ${order.channel.toUpperCase()}`, align: 'left' });
-        if (f.showDateTime) out.push({ text: `Time: ${order.timeStr || new Date().toLocaleString()}`, align: 'left' });
-        if (f.showTableGuests && order.tableId) {
-          out.push({ text: `Table: ${order.tableLabel || order.tableId} | ${order.guestCount} Guests`, align: 'left' });
-        }
-        out.push({ text: sep, align: 'left' });
-      } else if (secId === 'customer') {
-        let hasC = false;
-        if (f.showCustomerName && order.customerName) { out.push({ text: `Customer: ${order.customerName}`, align: 'left' }); hasC = true; }
-        if (f.showCustomerPhone && order.customerPhone) { out.push({ text: `Phone:    ${order.customerPhone}`, align: 'left' }); hasC = true; }
-        if (f.showDeliveryAddress && order.deliveryAddress) { out.push({ text: `Address:  ${order.deliveryAddress}`, align: 'left' }); hasC = true; }
-        if (f.showDeliveryAddress && order.note) { out.push({ text: `Note:     ${order.note}`, align: 'left' }); hasC = true; }
-        if (hasC) out.push({ text: sep, align: 'left' });
-      } else if (secId === 'items') {
-        if (f.showPreItemsNote && p.preItemsNote) {
-          out.push({ text: p.preItemsNote, align: 'left' });
-          out.push({ text: sep, align: 'left' });
-        }
-        items.forEach((it) => {
-          const showP = isKitchen ? f.showKitchenPrices : f.showCustomerPrices;
-          const lbl = `${it.quantity}x ${it.name}${it.variantName ? ' (' + it.variantName + ')' : ''}`;
-          out.push({ text: showP ? padLine(lbl, fmtPkr(it.lineTotalPkr), w) : lbl, align: 'left', bold: true });
-          if (f.showDishNotes && it.notes) out.push({ text: `  Note: ${it.notes}`, align: 'left' });
-        });
-        out.push({ text: sep, align: 'left' });
-      } else if (secId === 'totals' && !isKitchen) {
-        if (f.showBreakdown) {
-          out.push({ text: padLine('Subtotal', fmtPkr(order.subtotalPkr), w), align: 'left' });
-          if (order.discountPkr > 0) out.push({ text: padLine('Discount', '-' + fmtPkr(order.discountPkr), w), align: 'left' });
-          if (order.deliveryFeePkr > 0) out.push({ text: padLine('Delivery Fee', fmtPkr(order.deliveryFeePkr), w), align: 'left' });
-          if (order.taxPkr > 0) out.push({ text: padLine('Tax', fmtPkr(order.taxPkr), w), align: 'left' });
-          out.push({ text: sep, align: 'left' });
-        }
-        out.push({ text: padLine('TOTAL', fmtPkr(order.totalPkr), w), align: 'left', bold: true, size: 1.2 });
-        if (order.paidPkr > 0 && order.balancePkr > 0) {
-          out.push({ text: padLine('Paid', fmtPkr(order.paidPkr), w), align: 'left' });
-          out.push({ text: padLine('Balance Due', fmtPkr(order.balancePkr), w), align: 'left', bold: true });
-        }
-        out.push({ text: sep, align: 'left' });
-      } else if (secId === 'payment' && !isKitchen && f.showPayment) {
-        out.push({ text: padLine('Payment', `${order.paymentMethod} (${order.paymentStatus.toUpperCase()})`, w), align: 'left' });
-        out.push({ text: sep, align: 'left' });
-      } else if (secId === 'rider' && !isKitchen && f.showRider && order.riderName) {
-        out.push({ text: `Rider: ${order.riderName} (${order.riderPhone || ''})`, align: 'left' });
-        out.push({ text: sep, align: 'left' });
-      } else if (secId === 'footer') {
-        if (f.showPostTotalNote && p.postTotalNote) out.push({ text: p.postTotalNote, align: 'center' });
-        if (f.showUrduGreeting && p.urduGreeting) out.push({ text: p.urduGreeting, align: 'center', bold: true, urdu: true });
-        if (f.showFooter && p.footerMessage) out.push({ text: p.footerMessage, align: 'center' });
+        addLocalAudit('ORDER_CREATED', 'orders', order.id, `Created ${order.orderNumber} (${order.orderType}) Rs ${order.totalPkr}`);
       }
-    };
-
-    p.sectionOrder.forEach((s) => pushSec(s.id));
-    return out;
-  }
-
-  function renderReceiptPreviewText(order, slipType = 'customer') {
-    const w = state.settings.paperChars || 32;
-    return buildCleanReceiptLines(order, slipType)
-      .map((row) => (row.align === 'center' ? centerLine(row.text, w) : row.text))
-      .join('\n');
-  }
-
-  function renderReceiptToPngDataUrl(order, slipType = 'customer') {
-    const preset = PAPER_PRESETS[state.settings.paperWidthPreset] || PAPER_PRESETS['58'];
-    const canvasW = preset.px;
-    const rows = buildCleanReceiptLines(order, slipType);
-    const baseFont = canvasW >= 500 ? 22 : 17;
-    const lineH = Math.round(baseFont * 1.42);
-    const padY = 24;
-    const canvasH = padY * 2 + rows.length * lineH + 30;
-
-    const canvas = document.createElement('canvas');
-    canvas.width = canvasW;
-    canvas.height = canvasH;
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvasW, canvasH);
-    ctx.fillStyle = '#000000';
-    ctx.textBaseline = 'top';
-
-    let y = padY;
-    rows.forEach((r) => {
-      const fSize = Math.round(baseFont * (r.size || 1));
-      const family = r.urdu ? '"Noto Sans Arabic", Tahoma, sans-serif' : '"Courier New", Courier, monospace';
-      ctx.font = `${r.bold ? 'bold ' : ''}${fSize}px ${family}`;
-      if (r.align === 'center') {
-        ctx.textAlign = 'center';
-        ctx.fillText(r.text, canvasW / 2, y);
+      break;
+    }
+    case 'UPDATE_ORDER': {
+      state.orders = state.orders.map((o) => o.id === entityId ? normalizeOrder(o.id, { ...o, ...payload, updatedAt: nowIso }) : o);
+      if (payload._releaseTableId) {
+        state.tables = state.tables.map((tb) => tb.id === payload._releaseTableId
+          ? normalizeTable(tb.id, { ...tb, status: 'available', activeOrderId: '', guestCount: 0, updatedAt: nowIso })
+          : tb);
+      }
+      if (payload._auditSummary) {
+        addLocalAudit(payload._auditAction || 'ORDER_UPDATED', 'orders', entityId, payload._auditSummary);
+      }
+      break;
+    }
+    case 'ASSIGN_RIDER': {
+      const { orderId, rider, assignmentId } = payload;
+      const ord = state.orders.find((o) => o.id === orderId);
+      if (!ord) break;
+      const cashDue = ord.paymentMethod === 'Cash' && ord.paymentStatus !== 'paid' ? ord.balancePkr : 0;
+      const asgn = normalizeAssignment(assignmentId, {
+        orderId: ord.id,
+        orderNumber: ord.orderNumber,
+        riderId: rider.id,
+        riderName: rider.name,
+        riderPhone: rider.phone || '',
+        customerName: ord.customerName,
+        customerPhone: ord.customerPhone,
+        deliveryAddress: ord.deliveryAddress,
+        paymentMethod: ord.paymentMethod,
+        paymentStatus: ord.paymentStatus,
+        totalPkr: ord.totalPkr,
+        cashDuePkr: cashDue,
+        status: 'assigned',
+        cashHandoverStatus: cashDue > 0 ? 'pending' : 'not_applicable',
+        assignedAt: nowIso,
+        updatedAt: nowIso
+      });
+      state.assignments = [asgn, ...state.assignments.filter((a) => a.id !== assignmentId && a.orderId !== orderId)];
+      state.orders = state.orders.map((o) => o.id === orderId
+        ? normalizeOrder(o.id, { ...o, status: 'dispatched', riderId: rider.id, riderName: rider.name, riderPhone: rider.phone || '', updatedAt: nowIso })
+        : o);
+      addLocalAudit('RIDER_ASSIGNED', 'riderAssignments', assignmentId, `Assigned ${rider.name} to #${ord.orderNumber}`);
+      break;
+    }
+    case 'RIDER_STEP': {
+      const { step } = payload;
+      const asgn = state.assignments.find((a) => a.id === entityId);
+      if (!asgn) break;
+      const delivered = step === 'delivered';
+      const nextCashStatus = delivered && asgn.cashDuePkr > 0 ? 'with_rider' : asgn.cashHandoverStatus;
+      const nextCollected = delivered && asgn.cashDuePkr > 0 ? asgn.cashDuePkr : asgn.cashCollectedPkr;
+      state.assignments = state.assignments.map((a) => a.id === entityId
+        ? normalizeAssignment(a.id, { ...a, status: step, cashCollectedPkr: nextCollected, cashHandoverStatus: nextCashStatus, deliveredAt: delivered ? nowIso : a.deliveredAt, updatedAt: nowIso })
+        : a);
+      if (delivered) {
+        state.orders = state.orders.map((o) => o.id === asgn.orderId
+          ? normalizeOrder(o.id, { ...o, status: 'delivered', cashHandoverStatus: nextCashStatus, updatedAt: nowIso })
+          : o);
+      }
+      addLocalAudit('DELIVERY_STATUS_UPDATED', 'riderAssignments', entityId, `Rider updated #${asgn.orderNumber} to ${step}`);
+      break;
+    }
+    case 'RIDER_SUBMIT_COD': {
+      const asgn = state.assignments.find((a) => a.id === entityId);
+      if (!asgn) break;
+      state.assignments = state.assignments.map((a) => a.id === entityId
+        ? normalizeAssignment(a.id, { ...a, cashHandoverStatus: 'submitted_by_rider', submittedAt: nowIso, updatedAt: nowIso })
+        : a);
+      state.orders = state.orders.map((o) => o.id === asgn.orderId
+        ? normalizeOrder(o.id, { ...o, cashHandoverStatus: 'submitted_by_rider', updatedAt: nowIso })
+        : o);
+      addLocalAudit('COD_SUBMITTED', 'riderAssignments', entityId, `Rider submitted COD Rs ${asgn.cashCollectedPkr || asgn.cashDuePkr} for #${asgn.orderNumber}`);
+      break;
+    }
+    case 'VERIFY_COD': {
+      const { receivedPkr } = payload;
+      const asgn = state.assignments.find((a) => a.id === entityId);
+      if (!asgn) break;
+      state.assignments = state.assignments.map((a) => a.id === entityId
+        ? normalizeAssignment(a.id, { ...a, counterReceivedPkr: receivedPkr, cashHandoverStatus: 'received_by_counter', receivedAt: nowIso, updatedAt: nowIso })
+        : a);
+      state.orders = state.orders.map((o) => o.id === asgn.orderId
+        ? normalizeOrder(o.id, { ...o, paymentStatus: 'paid', paidPkr: receivedPkr, balancePkr: 0, status: 'completed', cashHandoverStatus: 'received_by_counter', updatedAt: nowIso })
+        : o);
+      addLocalAudit('COD_VERIFIED', 'riderAssignments', entityId, `Verified COD Rs ${receivedPkr} for #${asgn.orderNumber}`);
+      break;
+    }
+    case 'RIDER_SOS': {
+      state.riderSos.unshift({ id: entityId, ...payload, status: 'open', createdAt: nowIso });
+      addLocalAudit('RIDER_SOS_TRIGGERED', 'riderSosAlerts', entityId, `Emergency SOS from ${payload.riderName}`);
+      break;
+    }
+    case 'RESOLVE_SOS': {
+      state.riderSos = state.riderSos.map((s) => s.id === entityId ? { ...s, status: 'resolved', resolvedAt: nowIso } : s);
+      addLocalAudit('RIDER_SOS_RESOLVED', 'riderSosAlerts', entityId, 'Resolved rider SOS alert');
+      break;
+    }
+    case 'RIDER_DUTY': {
+      state.riders = state.riders.map((r) => r.id === entityId ? normalizeRider(r.id, { ...r, isOnline: payload.isOnline, updatedAt: nowIso }) : r);
+      break;
+    }
+    case 'SAVE_MENU': {
+      const idx = state.menuItems.findIndex((m) => m.id === entityId);
+      const docObj = { id: entityId, ...payload, updatedAt: nowIso };
+      if (idx >= 0) state.menuItems[idx] = docObj;
+      else state.menuItems.unshift(docObj);
+      addLocalAudit('MENU_UPDATED', 'menuItems', entityId, `Saved dish ${payload.name} (Rs ${payload.pricePkr})`);
+      break;
+    }
+    case 'DELETE_MENU': {
+      state.menuItems = state.menuItems.filter((m) => m.id !== entityId);
+      addLocalAudit('MENU_DELETED', 'menuItems', entityId, 'Deleted menu item');
+      break;
+    }
+    case 'SAVE_DEAL': {
+      const deal = normalizeDailyDeal(entityId, { ...payload, updatedAt: nowIso });
+      const idx = state.dailyDeals.findIndex((d) => d.id === entityId);
+      if (idx >= 0) state.dailyDeals[idx] = deal;
+      else state.dailyDeals.unshift(deal);
+      addLocalAudit('DEAL_UPDATED', 'dailyDeals', entityId, `Saved daily deal ${deal.title}`);
+      break;
+    }
+    case 'DELETE_DEAL': {
+      state.dailyDeals = state.dailyDeals.filter((d) => d.id !== entityId);
+      break;
+    }
+    case 'SAVE_TABLE': {
+      const tb = normalizeTable(entityId, { ...payload, updatedAt: nowIso });
+      const idx = state.tables.findIndex((x) => x.id === entityId);
+      if (idx >= 0) state.tables[idx] = tb;
+      else state.tables.push(tb);
+      break;
+    }
+    case 'DELETE_TABLE': {
+      state.tables = state.tables.filter((x) => x.id !== entityId);
+      break;
+    }
+    case 'SAVE_INVENTORY': {
+      if (payload._delta !== undefined || payload._waste !== undefined) {
+        state.inventory = applyInventoryDelta(state.inventory, entityId, payload._delta || 0, payload._waste || 0);
+        addLocalAudit('INVENTORY_ADJUSTED', 'inventory', entityId, `Adjusted stock (${payload._delta || 0} delta, ${payload._waste || 0} waste)`);
       } else {
-        ctx.textAlign = 'left';
-        ctx.fillText(r.text, 8, y);
+        state.inventory.unshift({ id: entityId, ...payload, updatedAt: nowIso });
+        addLocalAudit('INVENTORY_ADDED', 'inventory', entityId, `Added stock item ${payload.name}`);
       }
-      y += lineH;
-    });
-
-    return canvas.toDataURL('image/png');
+      break;
+    }
+    case 'ADD_EXPENSE': {
+      state.expenses.unshift({ id: entityId, ...payload, createdAt: nowIso });
+      addLocalAudit('EXPENSE_LOGGED', 'expenses', entityId, `Logged expense ${payload.title} (Rs ${payload.amountPkr})`);
+      break;
+    }
+    case 'SAVE_STAFF': {
+      const col = payload._col;
+      const rec = { id: entityId, ...payload.data, updatedAt: nowIso };
+      if (col === 'riders') {
+        const norm = normalizeRider(entityId, rec);
+        state.riders = [norm, ...state.riders.filter((r) => r.id !== entityId)];
+      } else if (col === 'admins') {
+        state.adminsList = [rec, ...state.adminsList.filter((a) => a.id !== entityId)];
+      } else {
+        state.waiters = [rec, ...state.waiters.filter((w) => w.id !== entityId)];
+      }
+      addLocalAudit('RBAC_UPDATED', col, entityId, `Updated staff access for ${rec.name || rec.email || entityId}`);
+      break;
+    }
+    case 'SAVE_SETTINGS': {
+      state.settings = { ...state.settings, ...payload };
+      addLocalAudit('SETTINGS_UPDATED', 'restaurantSettings', 'default', 'Updated restaurant & printer settings');
+      break;
+    }
+    case 'SAVE_PARCHI': {
+      state.parchi = mergeParchiConfig(payload);
+      addLocalAudit('PARCHI_UPDATED', 'restaurantSettings', 'parchiLayout', 'Saved thermal parchi layout');
+      break;
+    }
+    default:
+      break;
   }
 
-  async function printViaRawBT(order, slipType = 'customer') {
+  persistLocalStateAndBroadcast();
+  syncCoord?.reportSynced('orders');
+}
+
+async function applyMutationToFirestore(entry) {
+  if (!fb?.db || !fb?.fs) throw new Error('Firestore not initialized');
+  const { doc, setDoc, updateDoc, deleteDoc, addDoc, collection, serverTimestamp } = fb.fs;
+  const db = fb.db;
+  const { type, entityId, payload } = entry;
+
+  const logAuditFs = async (actionType, targetCollection, targetId, summary) => {
     try {
-      if (state.settings.printerEngine === 'browser_print') {
-        const area = $('printOutputArea');
-        area.innerHTML = `<pre style="font-family:monospace;font-size:12px;white-space:pre-wrap;">${esc(renderReceiptPreviewText(order, slipType))}</pre>`;
-        setTimeout(() => window.print(), 120);
-        showToast('Opened Browser Print Preview');
-        return;
-      }
-      if (state.settings.printerEngine === 'rawbt_text') {
-        const asciiOnly = renderReceiptPreviewText(order, slipType).replace(/[^\x20-\x7E\n]/g, ' ');
-        const b64 = btoa(asciiOnly + '\n\n\n');
-        window.location.href = 'rawbt:base64,' + b64;
-        showToast('Sent Clean Text to RawBT');
-        return;
-      }
-      const pngDataUrl = renderReceiptToPngDataUrl(order, slipType);
-      window.location.href = 'rawbt:' + pngDataUrl;
-      showToast('Sent Crisp Slip to RawBT');
-    } catch (err) {
-      showToast('Print error: ' + (err.message || 'Check RawBT connection'), true);
-    }
-  }
-
-  async function handleOrderPrint(order, mode = 'both') {
-    if (mode === 'both' && state.parchi.features.printKitchenFirst) {
-      await printViaRawBT(order, 'kitchen');
-      setTimeout(() => printViaRawBT(order, 'customer'), 1100);
-    } else {
-      await printViaRawBT(order, mode === 'kitchen' ? 'kitchen' : 'customer');
-    }
-  }
-
-  function getSampleOrder() {
-    return {
-      id: 'DS-1945-102',
-      orderNumber: 'DS-1945-102',
-      orderType: 'delivery',
-      channel: 'customer_web',
-      timeStr: new Date().toLocaleString([], { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
-      tableId: 'table_3',
-      tableLabel: 'Table 3',
-      guestCount: 4,
-      customerName: 'Hamza Khan',
-      customerPhone: '03001234567',
-      deliveryAddress: 'House 14, Street 6, Gulshan M',
-      note: 'Call on arrival at gate',
-      deliveryFeePkr: toPkrInt(state.settings.defaultDeliveryFeePkr || 150),
-      paymentMethod: 'Cash',
-      paymentStatus: 'unpaid',
-      riderName: 'Bilal Ahmad',
-      riderPhone: '03119876543',
-      items: [
-        { itemId: 'sample1', name: 'Mutton Shanwari Karahi', variantName: 'Full', quantity: 1, unitPricePkr: 3600 },
-        { itemId: 'sample2', name: 'Roghni Naan', quantity: 4, unitPricePkr: 90, notes: 'Send green chutney extra' }
-      ]
-    };
-  }
-
-  function getScannableQrHtml(url, size = 144) {
-    const encoded = encodeURIComponent(url);
-    return `<img src="https://api.qrserver.com/v1/create-qr-code/?size=${size}x${size}&margin=4&data=${encoded}" width="${size}" height="${size}" alt="Table QR" style="display:block;border-radius:8px;background:#fff;" loading="lazy" />`;
-  }
-
-  // ---------------- 4 FOOD DEPARTMENTS ANALYTICS ----------------
-  function computeDepartmentBreakdown() {
-    const summary = {
-      tandoor: { qty: 0, sales: 0, items: {}, history: [] },
-      bbq: { qty: 0, sales: 0, items: {}, history: [] },
-      fast_food: { qty: 0, sales: 0, items: {}, history: [] },
-      pakistani: { qty: 0, sales: 0, items: {}, history: [] }
-    };
-
-    const menuLookup = new Map();
-    state.menuItems.forEach((m) => menuLookup.set(String(m.name || '').toLowerCase(), m));
-
-    state.orders.forEach((o) => {
-      if (o.status === 'cancelled') return;
-      if (!isWithinFilter(o.createdAt, state.sectionDateFilter)) return;
-
-      o.items.forEach((it) => {
-        const meta = menuLookup.get(String(it.name || '').toLowerCase());
-        const dept = classifyFoodSection(it.name, meta?.categoryName || '', meta?.department || '');
-        const bucket = summary[dept];
-        if (!bucket) return;
-        bucket.qty += it.quantity;
-        bucket.sales += it.lineTotalPkr;
-
-        const itemKey = it.variantName ? `${it.name} (${it.variantName})` : it.name;
-        if (!bucket.items[itemKey]) bucket.items[itemKey] = { qty: 0, sales: 0 };
-        bucket.items[itemKey].qty += it.quantity;
-        bucket.items[itemKey].sales += it.lineTotalPkr;
-
-        bucket.history.push({
-          orderNumber: o.orderNumber,
-          itemName: itemKey,
-          qty: it.quantity,
-          total: it.lineTotalPkr,
-          target: o.tableLabel || o.customerName || 'Walk-in',
-          time: o.createdAt ? new Date(o.createdAt).toLocaleString([], { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : ''
-        });
+      const ev = buildAuditEvent({
+        actionType,
+        actorUid: state.user?.uid || '',
+        actorName: state.adminDoc?.name || state.user?.displayName || 'Admin',
+        actorRole: state.adminDoc?.role || 'owner',
+        targetCollection,
+        targetId,
+        summary
       });
-    });
+      await addDoc(collection(db, 'auditEvents'), { ...ev, createdAt: serverTimestamp() });
+    } catch (_) {}
+  };
 
-    return summary;
-  }
-
-  // ---------------- ORDER, PAYMENT & COD SERVER MUTATIONS ----------------
-  async function updateOrderStatusAdmin(orderId, nextStatus, reason = '') {
-    const orderRef = doc(db, 'orders', orderId);
-    const nowIso = new Date().toISOString();
-
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(orderRef);
-      if (!snap.exists()) throw new Error('Order not found');
-      const current = normalizeOrder(snap.id, snap.data());
-      if (!canTransitionOrder(current.status, nextStatus)) {
-        throw new Error(`Invalid transition: ${current.status} -> ${nextStatus}`);
-      }
-
-      const patch = {
-        status: nextStatus,
-        updatedAt: serverTimestamp(),
-        updatedByUid: state.user.uid,
-        version: current.version + 1
-      };
-      if (nextStatus === 'preparing' && !current.acceptedAt) patch.acceptedAt = serverTimestamp();
-      if (nextStatus === 'ready') patch.readyAt = serverTimestamp();
-      if (nextStatus === 'dispatched') patch.dispatchedAt = serverTimestamp();
-      if (nextStatus === 'delivered') patch.deliveredAt = serverTimestamp();
-      if (nextStatus === 'completed') patch.completedAt = serverTimestamp();
-      if (nextStatus === 'cancelled') {
-        patch.cancelledAt = serverTimestamp();
-        patch.cancelReason = reason;
-      }
-
-      tx.update(orderRef, patch);
-
-      if (current.trackingToken) {
-        const trackRef = doc(db, 'publicOrderTracking', current.trackingToken);
-        const tSnap = await tx.get(trackRef);
-        if (tSnap.exists()) {
-          tx.update(trackRef, { status: nextStatus, updatedAt: serverTimestamp() });
-        }
-      }
-
-      // Release table automatically if dine-in order completed or cancelled
-      if ((nextStatus === 'completed' || nextStatus === 'cancelled') && current.tableId) {
-        const tblRef = doc(db, 'tables', current.tableId);
-        const tblSnap = await tx.get(tblRef);
-        if (tblSnap.exists() && tblSnap.data().activeOrderId === orderId) {
-          tx.update(tblRef, {
-            status: 'available',
-            activeOrderId: '',
-            guestCount: 0,
-            updatedAt: serverTimestamp(),
-            version: (Number(tblSnap.data().version) || 1) + 1
+  try {
+    switch (type) {
+      case 'CREATE_ORDER': {
+        await setDoc(doc(db, 'orders', entityId), { ...payload, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+        if (payload.tableId) {
+          await updateDoc(doc(db, 'tables', payload.tableId), {
+            status: 'occupied', activeOrderId: entityId, guestCount: payload.guestCount || 2, updatedAt: serverTimestamp()
           });
         }
+        await logAuditFs('ORDER_CREATED', 'orders', entityId, `Created ${payload.orderNumber}`);
+        break;
       }
-    });
+      case 'UPDATE_ORDER': {
+        const clean = { ...payload };
+        const relTable = clean._releaseTableId;
+        const summary = clean._auditSummary;
+        const action = clean._auditAction;
+        delete clean._releaseTableId;
+        delete clean._auditSummary;
+        delete clean._auditAction;
+        await updateDoc(doc(db, 'orders', entityId), { ...clean, updatedAt: serverTimestamp() });
+        if (relTable) {
+          await updateDoc(doc(db, 'tables', relTable), { status: 'available', activeOrderId: '', guestCount: 0, updatedAt: serverTimestamp() });
+        }
+        if (summary) await logAuditFs(action || 'ORDER_UPDATED', 'orders', entityId, summary);
+        break;
+      }
+      case 'ASSIGN_RIDER': {
+        const { orderId, rider, assignmentId } = payload;
+        const ord = state.orders.find((o) => o.id === orderId);
+        const cashDue = ord && ord.paymentMethod === 'Cash' && ord.paymentStatus !== 'paid' ? ord.balancePkr : 0;
+        await setDoc(doc(db, 'riderAssignments', assignmentId), {
+          orderId, orderNumber: ord?.orderNumber || '', riderId: rider.id, riderName: rider.name,
+          riderPhone: rider.phone || '', customerName: ord?.customerName || '', customerPhone: ord?.customerPhone || '',
+          deliveryAddress: ord?.deliveryAddress || '', paymentMethod: ord?.paymentMethod || 'Cash',
+          paymentStatus: ord?.paymentStatus || 'unpaid', totalPkr: ord?.totalPkr || 0, cashDuePkr: cashDue,
+          status: 'assigned', cashHandoverStatus: cashDue > 0 ? 'pending' : 'not_applicable',
+          assignedAt: serverTimestamp(), updatedAt: serverTimestamp()
+        }, { merge: true });
+        await updateDoc(doc(db, 'orders', orderId), {
+          status: 'dispatched', riderId: rider.id, riderName: rider.name, riderPhone: rider.phone || '', updatedAt: serverTimestamp()
+        });
+        await logAuditFs('RIDER_ASSIGNED', 'riderAssignments', assignmentId, `Assigned ${rider.name}`);
+        break;
+      }
+      case 'RIDER_STEP': {
+        const asgn = state.assignments.find((a) => a.id === entityId);
+        const delivered = payload.step === 'delivered';
+        const nextCash = delivered && asgn?.cashDuePkr > 0 ? 'with_rider' : (asgn?.cashHandoverStatus || 'pending');
+        await updateDoc(doc(db, 'riderAssignments', entityId), {
+          status: payload.step,
+          ...(delivered ? { cashCollectedPkr: asgn?.cashDuePkr || 0, cashHandoverStatus: nextCash, deliveredAt: serverTimestamp() } : {}),
+          updatedAt: serverTimestamp()
+        });
+        if (delivered && asgn?.orderId) {
+          await updateDoc(doc(db, 'orders', asgn.orderId), { status: 'delivered', cashHandoverStatus: nextCash, updatedAt: serverTimestamp() });
+        }
+        break;
+      }
+      case 'RIDER_SUBMIT_COD': {
+        const asgn = state.assignments.find((a) => a.id === entityId);
+        await updateDoc(doc(db, 'riderAssignments', entityId), { cashHandoverStatus: 'submitted_by_rider', submittedAt: serverTimestamp(), updatedAt: serverTimestamp() });
+        if (asgn?.orderId) await updateDoc(doc(db, 'orders', asgn.orderId), { cashHandoverStatus: 'submitted_by_rider', updatedAt: serverTimestamp() });
+        break;
+      }
+      case 'VERIFY_COD': {
+        const asgn = state.assignments.find((a) => a.id === entityId);
+        await updateDoc(doc(db, 'riderAssignments', entityId), {
+          counterReceivedPkr: payload.receivedPkr, cashHandoverStatus: 'received_by_counter', receivedAt: serverTimestamp(), updatedAt: serverTimestamp()
+        });
+        if (asgn?.orderId) {
+          await updateDoc(doc(db, 'orders', asgn.orderId), {
+            paymentStatus: 'paid', paidPkr: payload.receivedPkr, balancePkr: 0, status: 'completed',
+            cashHandoverStatus: 'received_by_counter', updatedAt: serverTimestamp()
+          });
+        }
+        await logAuditFs('COD_VERIFIED', 'riderAssignments', entityId, `Verified COD Rs ${payload.receivedPkr}`);
+        break;
+      }
+      case 'RIDER_SOS':
+        await setDoc(doc(db, 'riderSosAlerts', entityId), { ...payload, status: 'open', createdAt: serverTimestamp() });
+        break;
+      case 'RESOLVE_SOS':
+        await updateDoc(doc(db, 'riderSosAlerts', entityId), { status: 'resolved', resolvedAt: serverTimestamp() });
+        break;
+      case 'RIDER_DUTY':
+        await updateDoc(doc(db, 'riders', entityId), { isOnline: payload.isOnline, updatedAt: serverTimestamp() });
+        break;
+      case 'SAVE_MENU':
+        await setDoc(doc(db, 'menuItems', entityId), { ...payload, updatedAt: serverTimestamp() }, { merge: true });
+        break;
+      case 'DELETE_MENU':
+        await deleteDoc(doc(db, 'menuItems', entityId));
+        break;
+      case 'SAVE_DEAL':
+        await setDoc(doc(db, 'dailyDeals', entityId), { ...payload, updatedAt: serverTimestamp() }, { merge: true });
+        break;
+      case 'DELETE_DEAL':
+        await deleteDoc(doc(db, 'dailyDeals', entityId));
+        break;
+      case 'SAVE_TABLE':
+        await setDoc(doc(db, 'tables', entityId), { ...payload, updatedAt: serverTimestamp() }, { merge: true });
+        break;
+      case 'DELETE_TABLE':
+        await deleteDoc(doc(db, 'tables', entityId));
+        break;
+      case 'SAVE_INVENTORY': {
+        if (payload._delta !== undefined || payload._waste !== undefined) {
+          const updated = applyInventoryDelta(state.inventory, entityId, payload._delta || 0, payload._waste || 0).find((x) => x.id === entityId);
+          if (updated) await setDoc(doc(db, 'inventory', entityId), { ...updated, updatedAt: serverTimestamp() }, { merge: true });
+        } else {
+          await setDoc(doc(db, 'inventory', entityId), { ...payload, updatedAt: serverTimestamp() }, { merge: true });
+        }
+        break;
+      }
+      case 'ADD_EXPENSE':
+        await setDoc(doc(db, 'expenses', entityId), { ...payload, createdAt: serverTimestamp() });
+        break;
+      case 'SAVE_STAFF':
+        await setDoc(doc(db, payload._col, entityId), { ...payload.data, updatedAt: serverTimestamp() }, { merge: true });
+        break;
+      case 'SAVE_SETTINGS':
+        await setDoc(doc(db, 'restaurantSettings', 'default'), { ...payload, updatedAt: serverTimestamp() }, { merge: true });
+        break;
+      case 'SAVE_PARCHI':
+        await setDoc(doc(db, 'restaurantSettings', 'parchiLayout'), { ...payload, updatedAt: serverTimestamp() }, { merge: true });
+        break;
+      default:
+        break;
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `${type}/${entityId}`, fb.auth);
+    throw err;
+  }
+}
 
-    if (nextStatus === 'cancelled') {
-      await logAudit({
-        actionType: 'ORDER_CANCELLED',
-        targetCollection: 'orders',
-        targetId: orderId,
-        summary: `Order cancelled (${reason || 'Admin action'})`,
-        metadata: { reason, at: nowIso }
-      });
+function initSyncCoordinator() {
+  syncCoord = new SyncCoordinator({
+    appId: 'dera_shanwari_admin',
+    collections: TRACKED_COLLECTIONS,
+    isOnlineFn: () => !state.simulatedOffline && navigator.onLine !== false,
+    executor: async (entry) => {
+      if (state.simulatedOffline || navigator.onLine === false) {
+        throw new Error('offline');
+      }
+      if (state.runtimeMode === 'firebase') {
+        await applyMutationToFirestore(entry);
+      } else {
+        await applyMutationLocally(entry);
+      }
+    },
+    onStateChange: () => {
+      updateSyncIndicators();
+    }
+  });
+}
+
+async function dispatchMutation(type, entityId, payload, idempotencyKey = '') {
+  const key = idempotencyKey || generateIdempotencyKey(`${type.toLowerCase()}_${entityId || 'x'}`);
+  await syncCoord.enqueueAndSync({ idempotencyKey: key, type, entityId, payload });
+  updateSyncIndicators();
+  scheduleRender();
+}
+
+// =========================================================
+// SYNC BANNER & DRAWER
+// =========================================================
+function updateSyncIndicators() {
+  if (!syncCoord) return;
+  const summary = syncCoord.getSummary();
+  const dot = $('syncIndicatorDot');
+  const txt = $('syncStatusText');
+  const banner = $('syncStatusBanner');
+
+  const modeLabel = state.runtimeMode === 'firebase' ? 'Firebase' : 'Local Sync';
+  if (dot) {
+    dot.className = `sync-dot ${!summary.online ? 'offline' : (summary.overallStatus === 'degraded' || summary.overallStatus === 'error' ? 'degraded' : 'online')}`;
+  }
+  if (txt) {
+    if (!summary.online) {
+      txt.textContent = summary.pendingWrites ? `Offline (${summary.pendingWrites} queued)` : t(state.lang, 'offlineMode');
+    } else if (summary.pendingWrites > 0) {
+      txt.textContent = `Syncing (${summary.pendingWrites})...`;
+    } else if (summary.failedCollections.length > 0) {
+      txt.textContent = `${modeLabel} · ${summary.failedCollections.length} stream warning`;
+    } else {
+      txt.textContent = `${modeLabel} · ${t(state.lang, 'synced')}`;
     }
   }
 
-  async function verifyOnlinePayment(orderId, approve, reason = '') {
-    const orderRef = doc(db, 'orders', orderId);
-    let orderNumber = orderId;
-    let totalPkr = 0;
-
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(orderRef);
-      if (!snap.exists()) throw new Error('Order not found');
-      const cur = normalizeOrder(snap.id, snap.data());
-      orderNumber = cur.orderNumber;
-      totalPkr = cur.totalPkr;
-
-      if (approve) {
-        tx.update(orderRef, {
-          paymentStatus: 'paid',
-          paymentVerificationStatus: 'verified',
-          paidPkr: cur.totalPkr,
-          balancePkr: 0,
-          paymentVerifiedByUid: state.user.uid,
-          paymentVerifiedAt: serverTimestamp(),
-          updatedByUid: state.user.uid,
-          updatedAt: serverTimestamp(),
-          version: cur.version + 1
-        });
-        if (cur.trackingToken) {
-          const trackRef = doc(db, 'publicOrderTracking', cur.trackingToken);
-          const tSnap = await tx.get(trackRef);
-          if (tSnap.exists()) tx.update(trackRef, { paymentStatus: 'paid', updatedAt: serverTimestamp() });
+  if (banner) {
+    const syncStateForUi = !summary.online ? 'offline'
+      : summary.overallStatus === 'error' ? 'error'
+      : summary.failedCollections.length > 0 ? 'error'
+      : summary.pendingWrites > 0 ? 'syncing'
+      : 'online';
+    const errText = summary.failedCollections.length
+      ? `Stream error on ${summary.failedCollections.map((c) => c.name).join(', ')}: ${summary.failedCollections[0].error}`
+      : '';
+    renderSyncBanner(banner, {
+      state: syncStateForUi,
+      pendingCount: summary.pendingWrites,
+      failedCount: summary.failedWrites,
+      errorMessage: errText,
+      onRetry: async () => {
+        if (state.simulatedOffline) {
+          state.simulatedOffline = false;
+          showToast('Connection restored — flushing offline queue...');
         }
-      } else {
-        tx.update(orderRef, {
-          paymentStatus: 'unpaid',
-          paymentVerificationStatus: 'rejected',
-          paymentRejectReason: reason,
-          paidPkr: 0,
-          balancePkr: cur.totalPkr,
-          updatedByUid: state.user.uid,
-          updatedAt: serverTimestamp(),
-          version: cur.version + 1
-        });
+        await syncCoord.flushNow({ force: true });
+        if (state.runtimeMode === 'firebase' && summary.failedCollections.length) {
+          startFirebaseListeners();
+        }
+        updateSyncIndicators();
+        scheduleRender();
       }
     });
+  }
+}
 
-    await logAudit({
-      actionType: approve ? 'PAYMENT_VERIFIED' : 'PAYMENT_REJECTED',
-      targetCollection: 'orders',
-      targetId: orderId,
-      amountPkr: approve ? totalPkr : 0,
-      summary: approve
-        ? `Verified online payment for Order #${orderNumber} (${fmtPkr(totalPkr)})`
-        : `Rejected online payment proof for Order #${orderNumber}: ${reason}`
-    });
+function openSyncDrawer() {
+  if (!syncCoord) return;
+  const summary = syncCoord.getSummary();
+  state.drawerContext = { type: 'sync' };
+  $('drawerTitle').textContent = 'Sync Health & Offline Queue';
+  $('drawerSub').textContent = `${state.runtimeMode === 'firebase' ? 'Live Firebase Firestore' : 'Local Operational Storage + Cross-Tab BroadcastChannel'}`;
+
+  const entries = summary.queueEntries || [];
+  const collections = [...syncCoord.collections.values()];
+
+  $('drawerBody').innerHTML = `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+      <button type="button" id="btnDrawerFlushQueue" class="btn-3d btn-primary-3d sm">Sync / Flush Now</button>
+      <button type="button" id="btnToggleSimOffline" class="btn-3d ${state.simulatedOffline ? 'btn-success-3d' : 'btn-warning-3d'} sm">
+        ${state.simulatedOffline ? 'Restore Connection (Go Online)' : 'Simulate Offline Mode'}
+      </button>
+    </div>
+
+    <article class="card-3d" style="margin-bottom:12px;">
+      <h4 class="card-title" style="margin-bottom:8px;">Offline Write Queue (${summary.pendingWrites} pending · ${summary.failedWrites} failed)</h4>
+      ${entries.length ? entries.slice(0, 12).map((e) => `
+        <div class="order-row-item">
+          <div>
+            <strong>${esc(e.type)}</strong> · <span class="mono">${esc(e.entityId || e.idempotencyKey.slice(0, 12))}</span>
+            <div class="muted-sm">Status: ${esc(e.status)} · Attempts: ${e.attemptCount ?? 0}${e.lastError ? ` · ${esc(e.lastError)}` : ''}</div>
+          </div>
+          <div style="display:flex;gap:4px;">
+            ${e.status !== 'synced' ? `<button type="button" class="btn-3d btn-primary-3d sm" data-q-retry="${esc(e.idempotencyKey)}">Retry</button>` : ''}
+            ${e.status !== 'synced' ? `<button type="button" class="btn-3d btn-danger-3d sm" data-q-dismiss="${esc(e.idempotencyKey)}">Drop</button>` : ''}
+          </div>
+        </div>`).join('') : '<p class="muted-sm">All writes flushed. Zero pending offline mutations.</p>'}
+    </article>
+
+    <article class="card-3d">
+      <h4 class="card-title" style="margin-bottom:8px;">Collection Streams (${summary.syncedCount}/${summary.totalCount} Healthy)</h4>
+      ${collections.map((c) => `
+        <div class="order-row-item">
+          <span class="mono">${esc(c.name)}</span>
+          <span class="badge ${c.status === 'synced' ? 'success' : c.status === 'error' ? 'danger' : 'warning'}">${esc(c.status.toUpperCase())}</span>
+        </div>`).join('')}
+    </article>
+  `;
+
+  $('detailDrawerBackdrop').classList.remove('hidden');
+
+  $('btnDrawerFlushQueue')?.addEventListener('click', async () => {
+    if (state.simulatedOffline) state.simulatedOffline = false;
+    const res = await syncCoord.flushNow({ force: true });
+    showToast(`Sync complete (${res.synced} synced, ${res.failed} failed)`);
+    openSyncDrawer();
+    scheduleRender();
+  });
+  $('btnToggleSimOffline')?.addEventListener('click', async () => {
+    state.simulatedOffline = !state.simulatedOffline;
+    if (!state.simulatedOffline) {
+      await syncCoord.flushNow({ force: true });
+      showToast('Back online — queued writes synced');
+    } else {
+      showToast('Offline simulation active — new edits will queue safely');
+    }
+    updateSyncIndicators();
+    openSyncDrawer();
+    scheduleRender();
+  });
+  $('drawerBody').querySelectorAll('[data-q-retry]').forEach((b) => b.addEventListener('click', async () => {
+    state.simulatedOffline = false;
+    await syncCoord.retryEntry(b.dataset.qRetry);
+    openSyncDrawer();
+    scheduleRender();
+  }));
+  $('drawerBody').querySelectorAll('[data-q-dismiss]').forEach((b) => b.addEventListener('click', async () => {
+    await syncCoord.dismissEntry(b.dataset.qDismiss);
+    openSyncDrawer();
+  }));
+}
+
+// =========================================================
+// PRINTING ENGINE (NON-BLOCKING & QUEUED WITH RETRY)
+// =========================================================
+function isAndroidDevice() {
+  return /android/i.test(navigator.userAgent || '');
+}
+
+function printViaEngine(order, slipType = 'customer', simulateFailure = false) {
+  const job = state.printQueue.enqueue({
+    order,
+    parchi: state.parchi,
+    settings: state.settings,
+    slipType,
+    engine: state.settings.printerEngine
+  });
+
+  if (simulateFailure) {
+    state.printQueue.markFailed(job.id, 'Simulated thermal printer paper-out / timeout');
+    showToast(`Print job failed for #${job.orderNumber} — use Retry in Print Queue`, true);
+    scheduleRender();
+    return job;
   }
 
-  async function issueOrderRefund(orderId, reason) {
-    const orderRef = doc(db, 'orders', orderId);
-    let orderNumber = orderId;
-    let refundAmt = 0;
+  return executePrintJob(job);
+}
 
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(orderRef);
-      if (!snap.exists()) throw new Error('Order not found');
-      const cur = normalizeOrder(snap.id, snap.data());
-      orderNumber = cur.orderNumber;
-      refundAmt = cur.paidPkr || cur.totalPkr;
-      tx.update(orderRef, {
-        paymentStatus: 'refunded',
-        status: 'cancelled',
-        refundReason: reason,
-        refundedAt: serverTimestamp(),
-        updatedByUid: state.user.uid,
-        updatedAt: serverTimestamp(),
-        version: cur.version + 1
-      });
-    });
-
-    await logAudit({
-      actionType: 'REFUND_ISSUED',
-      targetCollection: 'orders',
-      targetId: orderId,
-      amountPkr: -refundAmt,
-      summary: `Refund issued for Order #${orderNumber} (${fmtPkr(refundAmt)}): ${reason}`,
-      metadata: { reason }
-    });
+function executePrintJob(job) {
+  const area = $('printOutputArea');
+  if (job.engine.startsWith('rawbt') && isAndroidDevice()) {
+    try {
+      const b64 = btoa(unescape(encodeURIComponent(job.previewText + '\n\n\n')));
+      window.location.href = `rawbt:base64,${b64}`;
+      state.printQueue.markPrinted(job.id);
+      showToast(`Sent #${job.orderNumber} (${job.slipType}) to Android RawBT`);
+      scheduleRender();
+      return job;
+    } catch (err) {
+      state.printQueue.markFailed(job.id, err.message);
+      showToast(`RawBT error: ${err.message}`, true);
+      scheduleRender();
+      return job;
+    }
   }
 
-  async function verifyCodAssignment(assignId, receivedAmountPkr, notes = '') {
-    const received = toPkrInt(receivedAmountPkr);
-    const assignRef = doc(db, 'riderAssignments', assignId);
-    let metaSummary = '';
-    let discrepancy = 0;
-
-    await runTransaction(db, async (tx) => {
-      const aSnap = await tx.get(assignRef);
-      if (!aSnap.exists()) throw new Error('Assignment not found');
-      const a = normalizeAssignment(aSnap.id, aSnap.data());
-      discrepancy = received - a.cashDuePkr;
-      const handoverStatus = discrepancy === 0 ? 'received_by_counter' : 'discrepancy';
-      metaSummary = `COD verified Order #${a.orderNumber}: received ${fmtPkr(received)} vs due ${fmtPkr(a.cashDuePkr)}`;
-
-      tx.update(assignRef, {
-        cashHandoverStatus: handoverStatus,
-        counterReceivedByUid: state.user.uid,
-        counterReceivedPkr: received,
-        discrepancyPkr: discrepancy,
-        notes,
-        receivedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        version: a.version + 1
-      });
-
-      if (a.orderId) {
-        const ordRef = doc(db, 'orders', a.orderId);
-        const oSnap = await tx.get(ordRef);
-        if (oSnap.exists()) {
-          const o = normalizeOrder(oSnap.id, oSnap.data());
-          const paid = Math.min(o.totalPkr, received);
-          const balance = Math.max(0, o.totalPkr - paid);
-          const paySt = derivePaymentStatusFromAmounts(o.totalPkr, paid);
-          tx.update(ordRef, {
-            status: paySt === 'paid' ? 'completed' : o.status,
-            paymentStatus: paySt,
-            paidPkr: paid,
-            balancePkr: balance,
-            cashHandoverStatus: handoverStatus,
-            completedAt: paySt === 'paid' ? serverTimestamp() : (o.completedAt || null),
-            updatedByUid: state.user.uid,
-            updatedAt: serverTimestamp(),
-            version: o.version + 1
-          });
-        }
-      }
-    });
-
-    await logAudit({
-      actionType: discrepancy === 0 ? 'COD_VERIFIED' : 'COD_DISCREPANCY',
-      targetCollection: 'riderAssignments',
-      targetId: assignId,
-      amountPkr: received,
-      summary: metaSummary,
-      metadata: { discrepancyPkr: discrepancy, notes }
-    });
+  if (area) {
+    area.innerHTML = `<pre style="font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.35;white-space:pre-wrap;">${esc(job.previewText)}</pre>`;
   }
+  state.printQueue.markPrinted(job.id);
+  showToast(`Queued & formatted #${job.orderNumber} (${job.slipType.toUpperCase()}) for ${state.settings.paperWidthPreset}mm thermal print`);
+  scheduleRender();
+  return job;
+}
 
-  // ---------------- PDF REPORT ----------------
-  function generatePdfReport(title = 'Executive Financial & Operations Report') {
-    const rangeOrders = state.orders.filter((o) => isWithinFilter(o.createdAt, state.reportRange));
-    const rangeExp = state.expenses.filter((e) => isWithinFilter(e.createdAt, state.reportRange));
-    const rangeAssign = state.assignments.filter((a) => isWithinFilter(a.assignedAt || a.updatedAt, state.reportRange));
-    const rec = reconcileFinancialReport({
-      orders: rangeOrders,
-      expenses: rangeExp,
-      assignments: rangeAssign,
-      openingCashPkr: state.openingCashDrawer
-    });
-    const deptData = computeDepartmentBreakdown();
-
-    const area = $('printOutputArea');
+function printTableQrs(tablesList) {
+  const baseUrl = String(state.settings.customerAppUrl || '').replace(/\/+$/, '') || 'https://derashanwari.pk';
+  const area = $('printOutputArea');
+  if (area) {
     area.innerHTML = `
-      <div style="border-bottom:2px solid #000;padding-bottom:8px;margin-bottom:12px;">
-        <h2>${esc(state.settings.name)} (${esc(state.settings.urduName)})</h2>
-        <p>${esc(state.settings.address)} | Tel: ${esc(state.settings.phone)} | Hours: ${esc(state.settings.openingHours)}</p>
-        <p><strong>${esc(title)}</strong> (${esc(state.reportRange.toUpperCase())}) • Generated: ${new Date().toLocaleString()}</p>
-      </div>
-      <p><strong>Valid Orders:</strong> ${rec.totalOrders} (Cancelled: ${rec.cancelledOrders}) | <strong>Paid Sales:</strong> ${fmtPkr(rec.paidTotalPkr)} | <strong>Unpaid Balance:</strong> ${fmtPkr(rec.unpaidBalancePkr)} | <strong>Refunds:</strong> ${fmtPkr(rec.refundedPkr)} | <strong>Expenses:</strong> ${fmtPkr(rec.expensesPkr)} | <strong>Expected Cash Drawer:</strong> ${fmtPkr(rec.expectedCashDrawerPkr)}</p>
-      <h3 style="margin-top:12px;">4 Food Departments Summary</h3>
-      <table class="pdf-table">
-        <thead><tr><th>Department</th><th>Total Items Sold</th><th>Total Sales</th></tr></thead>
-        <tbody>
-          ${FOOD_SECTIONS.map((sec) => `<tr><td>${esc(sec.label)}</td><td>${deptData[sec.id].qty}</td><td>${fmtPkr(deptData[sec.id].sales)}</td></tr>`).join('')}
-        </tbody>
-      </table>
-      <h3 style="margin-top:14px;">Orders History (${rangeOrders.length})</h3>
-      <table class="pdf-table">
-        <thead><tr><th>Order #</th><th>Channel</th><th>Customer / Table</th><th>Payment</th><th>Status</th><th>Total</th><th>Paid</th></tr></thead>
-        <tbody>
-          ${rangeOrders.map((o) => `<tr><td>#${esc(o.orderNumber)}</td><td>${esc(o.channel)}</td><td>${esc(o.customerName || o.tableLabel || 'Walk-in')}</td><td>${esc(o.paymentMethod)} (${esc(o.paymentStatus)})</td><td>${esc(o.status.toUpperCase())}</td><td>${fmtPkr(o.totalPkr)}</td><td>${fmtPkr(o.paidPkr)}</td></tr>`).join('')}
-        </tbody>
-      </table>`;
-    setTimeout(() => window.print(), 180);
+      <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:14px;">
+        ${tablesList.map((tb) => `
+          <div style="border:1px solid #000;padding:12px;text-align:center;">
+            <h3>${esc(state.settings.restaurantName)}</h3>
+            <p><strong>${esc(tb.label)}</strong> (${esc(tb.zone)})</p>
+            ${renderOfflineQrSvg(`${baseUrl}/?table=${encodeURIComponent(tb.id)}&mode=dine_in`, { size: 150 })}
+            <p style="font-size:11px;">Scan for Dine-In Digital Menu</p>
+          </div>`).join('')}
+      </div>`;
+  }
+  showToast(`Formatted ${tablesList.length} Table QR card(s) for print`);
+}
+
+function exportZReportPrint() {
+  const filteredOrders = state.orders.filter((o) => isWithinFilter(o.createdAt, state.reportDateFilter));
+  const filteredExpenses = state.expenses.filter((e) => isWithinFilter(e.createdAt, state.reportDateFilter));
+  const rec = reconcileFinancialReport({
+    orders: filteredOrders,
+    expenses: filteredExpenses,
+    assignments: state.assignments,
+    openingCashPkr: state.openingCashDrawer
+  });
+  const area = $('printOutputArea');
+  if (area) {
+    area.innerHTML = `
+      <div style="font-family:sans-serif;padding:12px;">
+        <h2>${esc(state.settings.restaurantName)} — Z-Report (${esc(state.reportDateFilter.toUpperCase())})</h2>
+        <p>Generated: ${new Date().toLocaleString('en-PK')}</p>
+        <p>Total Orders: ${rec.totalOrders} | Paid Sales: ${fmtPkr(rec.paidTotalPkr)} | Unpaid: ${fmtPkr(rec.unpaidBalancePkr)}</p>
+        <p>Cash: ${fmtPkr(rec.cashPaidPkr)} | Digital: ${fmtPkr(rec.digitalPaidPkr)} | Expenses: ${fmtPkr(rec.expensesPkr)}</p>
+        <p><strong>Expected Cash Drawer: ${fmtPkr(rec.expectedCashDrawerPkr)} | Net Operating Cash: ${fmtPkr(rec.netOperatingCashPkr)}</strong></p>
+      </div>`;
+  }
+  showToast('Z-Report formatted for PDF / Print export');
+}
+
+// =========================================================
+// FIREBASE LIVE LISTENERS (BOUNDED & PER-COLLECTION HEALTH)
+// =========================================================
+function stopListeners() {
+  unsubscribers.forEach((fn) => { try { fn(); } catch (_) {} });
+  unsubscribers = [];
+}
+
+function startFirebaseListeners() {
+  stopListeners();
+  if (!fb?.db || !fb?.fs) return;
+  const { collection, doc, query, orderBy, limit, onSnapshot } = fb.fs;
+  const db = fb.db;
+  syncCoord.resetConnecting();
+
+  const listenCol = (name, qRef, onData) => {
+    const unsub = onSnapshot(qRef, (snap) => {
+      try {
+        onData(snap);
+        syncCoord.reportSynced(name);
+        scheduleRender();
+      } catch (err) {
+        syncCoord.reportError(name, err);
+      }
+    }, (err) => {
+      handleFirestoreError(err, OperationType.LIST, name, fb.auth);
+      syncCoord.reportError(name, err);
+    });
+    unsubscribers.push(unsub);
+  };
+
+  listenCol('orders', query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(200)), (snap) => {
+    const list = snap.docs.map((d) => normalizeOrder(d.id, d.data()));
+    if (state.initialOrdersLoaded && state.settings.autoPrintWebOrders) {
+      list.forEach((o) => {
+        if (!state.knownOrderIds.has(o.id) && o.channel === 'customer_web') {
+          printViaEngine(o, 'kitchen');
+        }
+      });
+    }
+    list.forEach((o) => state.knownOrderIds.add(o.id));
+    state.initialOrdersLoaded = true;
+    state.orders = list;
+  });
+
+  listenCol('tables', query(collection(db, 'tables'), limit(100)), (snap) => {
+    state.tables = snap.docs.map((d) => normalizeTable(d.id, d.data()));
+  });
+  listenCol('menuItems', query(collection(db, 'menuItems'), limit(300)), (snap) => {
+    state.menuItems = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  });
+  listenCol('dailyDeals', query(collection(db, 'dailyDeals'), limit(50)), (snap) => {
+    state.dailyDeals = snap.docs.map((d) => normalizeDailyDeal(d.id, d.data()));
+  });
+  listenCol('waiters', query(collection(db, 'waiters'), limit(100)), (snap) => {
+    state.waiters = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  });
+  listenCol('riders', query(collection(db, 'riders'), limit(100)), (snap) => {
+    state.riders = snap.docs.map((d) => normalizeRider(d.id, d.data()));
+  });
+  listenCol('riderAssignments', query(collection(db, 'riderAssignments'), orderBy('updatedAt', 'desc'), limit(150)), (snap) => {
+    state.assignments = snap.docs.map((d) => normalizeAssignment(d.id, d.data()));
+  });
+  listenCol('riderSosAlerts', query(collection(db, 'riderSosAlerts'), orderBy('createdAt', 'desc'), limit(40)), (snap) => {
+    state.riderSos = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  });
+  listenCol('admins', query(collection(db, 'admins'), limit(50)), (snap) => {
+    state.adminsList = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  });
+  listenCol('expenses', query(collection(db, 'expenses'), orderBy('createdAt', 'desc'), limit(150)), (snap) => {
+    state.expenses = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  });
+  listenCol('inventory', query(collection(db, 'inventory'), limit(150)), (snap) => {
+    state.inventory = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  });
+  listenCol('auditEvents', query(collection(db, 'auditEvents'), orderBy('clientTimestamp', 'desc'), limit(150)), (snap) => {
+    state.auditEvents = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  });
+  listenCol('customers', query(collection(db, 'customers'), limit(200)), (snap) => {
+    state.customersList = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  });
+  listenCol('locationSharingSessions', query(collection(db, 'locationSharingSessions'), limit(60)), (snap) => {
+    state.locationSessions = snap.docs.map((d) => normalizeLocationSessionCompat(d.id, d.data()));
+  });
+
+  // Restaurant Settings & Parchi Layout (fixed: both subscribed in real time!)
+  listenCol('restaurantSettings', doc(db, 'restaurantSettings', 'default'), (snap) => {
+    if (snap.exists()) {
+      state.settings = { ...DEFAULT_SETTINGS, ...snap.data() };
+      const hoursEl = $('storeHoursText');
+      if (hoursEl) hoursEl.textContent = state.settings.businessHours;
+    }
+  });
+  listenCol('parchiLayout', doc(db, 'restaurantSettings', 'parchiLayout'), (snap) => {
+    if (snap.exists()) {
+      state.parchi = mergeParchiConfig(snap.data());
+    }
+  });
+}
+
+// =========================================================
+// SHELL ENTRY: LOCAL MODE VS FIREBASE MODE
+// =========================================================
+function enterWorkspaceShell(userObj, adminObj, mode) {
+  state.runtimeMode = mode;
+  state.user = userObj;
+  state.adminDoc = adminObj;
+
+  $('authGateOverlay').classList.add('hidden');
+  $('appShell').classList.remove('hidden');
+  $('sidebarUserName').textContent = adminObj?.name || userObj?.displayName || 'Dera Owner';
+  $('sidebarUserRole').textContent = mode === 'firebase'
+    ? `${(adminObj?.role || 'owner').toUpperCase()} · Live Firebase`
+    : 'OWNER · Local Operational Mode';
+  $('storeHoursText').textContent = state.settings.businessHours;
+
+  renderSidebarNav();
+  updateSyncIndicators();
+  renderWorkspaceNow();
+}
+
+function startLocalOperationalMode() {
+  stopListeners();
+  const snap = loadLocalStore();
+  hydrateFromLocalSnapshot(snap);
+  TRACKED_COLLECTIONS.forEach((c) => syncCoord.reportSynced(c));
+
+  if (!broadcastChannel && typeof BroadcastChannel !== 'undefined') {
+    broadcastChannel = new BroadcastChannel(SYNC_BROADCAST_CHANNEL);
+    broadcastChannel.onmessage = (ev) => {
+      if (ev.data?.type === 'SYNC_SNAPSHOT') {
+        hydrateFromLocalSnapshot(loadLocalStore());
+        syncCoord.reportSynced('orders');
+        scheduleRender();
+      }
+    };
   }
 
-  // ---------------- SECURE SERVER-PROXY AI MANAGER (CONFIRMATION-GATED) ----------------
-  async function askPersonalAiManager(userMsg) {
-    if (!userMsg.trim() || state.aiLoading) return;
-    state.aiChat.push({ role: 'user', text: userMsg });
-    state.aiLoading = true;
-    state.pendingAiAction = null;
-    renderWorkspace();
+  enterWorkspaceShell(
+    { uid: 'owner_local_admin', email: 'derashanwarirestaurantfastfood@gmail.com', displayName: 'Dera Shanwari Owner' },
+    { name: 'Dera Shanwari Owner', role: 'owner' },
+    'local'
+  );
+  showToast('Local Operational Terminal ready — all changes persist & sync across tabs');
+}
 
-    const dept = computeDepartmentBreakdown();
+// =========================================================
+// NAVIGATION, THEME & BILINGUAL LANGUAGE
+// =========================================================
+function applyTheme(theme) {
+  state.theme = theme;
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem('dera_theme', theme);
+}
+
+function applyLanguage(lang) {
+  state.lang = lang === 'ur' ? 'ur' : 'en';
+  localStorage.setItem('dera_lang', state.lang);
+  document.documentElement.lang = state.lang;
+  document.documentElement.dir = state.lang === 'ur' ? 'rtl' : 'ltr';
+  const lbl = $('langToggleLabel');
+  if (lbl) lbl.textContent = state.lang === 'ur' ? 'EN' : 'اردو';
+  const brand = $('sidebarBrandTitle');
+  if (brand) brand.textContent = t(state.lang, 'brand');
+  const brandUr = $('sidebarBrandUrdu');
+  if (brandUr) brandUr.textContent = t(state.lang, 'brandUrdu');
+  const outLbl = $('btnSignOutLabel');
+  if (outLbl) outLbl.textContent = t(state.lang, 'signOut');
+  renderSidebarNav();
+  updateSyncIndicators();
+  renderWorkspaceNow();
+}
+
+function getBadgeCountForNav(id) {
+  if (id === 'orders') return state.orders.filter((o) => o.status === 'new' || o.paymentVerificationStatus === 'pending_review').length;
+  if (id === 'kitchen') return state.orders.filter((o) => o.status === 'new' || o.status === 'preparing').length;
+  if (id === 'riders') return state.assignments.filter((a) => a.cashHandoverStatus === 'submitted_by_rider').length + state.riderSos.filter((s) => s.status !== 'resolved').length;
+  if (id === 'inventory') return state.inventory.filter((it) => Number(it.stockQty) <= Number(it.reorderLevel)).length;
+  return 0;
+}
+
+function renderSidebarNav() {
+  const nav = $('sidebarNavList');
+  if (!nav) return;
+  nav.innerHTML = NAV_ITEMS.map((item) => {
+    const count = getBadgeCountForNav(item.id);
+    return `
+      <button type="button" class="nav-link ${state.activeView === item.id ? 'active' : ''}" data-nav="${item.id}">
+        <span class="nav-link-left"><span>${esc(t(state.lang, `nav_${item.id}`))}</span></span>
+        ${count > 0 ? `<span class="nav-count">${count}</span>` : ''}
+      </button>`;
+  }).join('');
+
+  nav.querySelectorAll('[data-nav]').forEach((btn) => {
+    btn.addEventListener('click', () => switchView(btn.dataset.nav));
+  });
+
+  document.querySelectorAll('#bottomMobileNav [data-nav]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.nav === state.activeView);
+  });
+
+  const titleEl = $('pageTitle');
+  if (titleEl) titleEl.textContent = t(state.lang, `nav_${state.activeView}`);
+}
+
+function switchView(viewId) {
+  state.activeView = viewId;
+  $('sidebarDrawer')?.classList.remove('open');
+  $('sidebarBackdrop')?.classList.add('hidden');
+  renderSidebarNav();
+  renderWorkspaceNow();
+}
+
+// =========================================================
+// COALESCED FOCUS-PRESERVING RENDERER
+// =========================================================
+function scheduleRender() {
+  if (renderTimer) return;
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    renderSidebarNav();
+    renderWorkspaceNow();
+  }, 60);
+}
+
+function renderWorkspaceNow() {
+  const root = $('workspaceContainer');
+  if (!root || state.runtimeMode === 'idle') return;
+
+  // Capture focus + caret position before DOM rebuild (fixes focus-loss bug while searching)
+  const activeEl = document.activeElement;
+  const focusId = activeEl && root.contains(activeEl) && activeEl.id ? activeEl.id : null;
+  const selStart = focusId && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+  const selEnd = focusId && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+
+  const helpers = {
+    fmtPkr,
+    fmtDateTime,
+    isWithinFilter,
+    classifyFoodSection,
+    computeDepartmentBreakdown,
+    buildUnifiedAccountsDirectory,
+    sampleOrder: getSampleOrder()
+  };
+
+  let html = '';
+  switch (state.activeView) {
+    case 'overview': html = renderOverviewView(state, helpers); break;
+    case 'pos': html = renderPosView(state, helpers); break;
+    case 'sections': html = renderSectionsView(state, helpers); break;
+    case 'orders': html = renderOrdersView(state, helpers); break;
+    case 'kitchen': html = renderKitchenView(state, helpers); break;
+    case 'riders': html = renderRidersView(state, helpers); break;
+    case 'rider_app': html = renderRiderTerminalView(state, helpers); break;
+    case 'inventory': html = renderInventoryView(state, helpers); break;
+    case 'menu': html = renderMenuView(state, helpers); break;
+    case 'tables': html = renderTablesView(state); break;
+    case 'parchi': html = renderParchiView(state, helpers); break;
+    case 'zreport': html = renderZReportView(state, helpers); break;
+    case 'accounts': html = renderAccountsView(state, helpers); break;
+    case 'permissions': html = renderPermissionsView(state); break;
+    case 'ai': html = renderAiView(state); break;
+    case 'audit': html = renderAuditView(state, helpers); break;
+    case 'settings': html = renderSettingsView(state); break;
+    default: html = renderOverviewView(state, helpers); break;
+  }
+
+  root.innerHTML = html;
+  bindWorkspaceEvents(root);
+
+  // Restore input focus & cursor position cleanly
+  if (focusId) {
+    const restored = document.getElementById(focusId);
+    if (restored && typeof restored.focus === 'function') {
+      restored.focus();
+      if (selStart !== null && typeof restored.setSelectionRange === 'function') {
+        try { restored.setSelectionRange(selStart, selEnd ?? selStart); } catch (_) {}
+      }
+    }
+  }
+}
+
+// =========================================================
+// ORDER & ACCOUNT INSPECTION DRAWERS
+// =========================================================
+function openOrderDrawer(orderId) {
+  const o = state.orders.find((x) => x.id === orderId);
+  if (!o) return;
+  state.drawerContext = { type: 'order', id: orderId };
+  $('drawerTitle').textContent = `Order #${o.orderNumber}`;
+  $('drawerSub').textContent = `${orderTypeDisplayLabel(o.orderType)} · ${o.channel} · ${fmtDateTime(o.createdAt)}`;
+  const preview = renderReceiptPreviewText(o, state.parchi, state.settings, 'customer');
+
+  $('drawerBody').innerHTML = `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      <button type="button" id="btnDrwPrintCust" class="btn-3d btn-primary-3d sm">Print Customer Bill</button>
+      <button type="button" id="btnDrwPrintKot" class="btn-3d btn-neutral-3d sm">Print Kitchen KOT</button>
+      ${o.paymentStatus !== 'paid' && o.status !== 'cancelled' ? `<button type="button" id="btnDrwMarkPaid" class="btn-3d btn-success-3d sm">Mark Paid</button>` : ''}
+    </div>
+    <article class="card-3d" style="margin-bottom:12px;">
+      <p class="card-meta" style="margin-bottom:0;">
+        Customer: <strong>${esc(o.customerName || o.tableLabel || 'Walk-in')}</strong> ${o.customerPhone ? `(${esc(o.customerPhone)})` : ''}<br/>
+        ${o.deliveryAddress ? `Address: ${esc(o.deliveryAddress)}<br/>` : ''}
+        Status: <strong>${esc(o.status.toUpperCase())}</strong> · Payment: <strong>${esc(o.paymentMethod)} (${esc(o.paymentStatus.toUpperCase())})</strong><br/>
+        Total: <strong>${fmtPkr(o.totalPkr)}</strong> · Paid: ${fmtPkr(o.paidPkr)} · Balance: ${fmtPkr(o.balancePkr)}
+      </p>
+    </article>
+    <pre class="receipt-preview-paper">${esc(preview)}</pre>
+  `;
+  $('detailDrawerBackdrop').classList.remove('hidden');
+
+  $('btnDrwPrintCust')?.addEventListener('click', () => printViaEngine(o, 'customer'));
+  $('btnDrwPrintKot')?.addEventListener('click', () => printViaEngine(o, 'kitchen'));
+  $('btnDrwMarkPaid')?.addEventListener('click', async () => {
+    await dispatchMutation('UPDATE_ORDER', o.id, {
+      paymentStatus: 'paid',
+      paymentVerificationStatus: 'verified',
+      paidPkr: o.totalPkr,
+      balancePkr: 0,
+      _auditAction: 'PAYMENT_MARKED_PAID',
+      _auditSummary: `Marked #${o.orderNumber} paid (${fmtPkr(o.totalPkr)})`
+    });
+    showToast(`Order #${o.orderNumber} marked Paid`);
+    openOrderDrawer(o.id);
+  });
+}
+
+function openAccountDrawer(accountKey) {
+  const acc = buildUnifiedAccountsDirectory().find((a) => a.key === accountKey);
+  if (!acc) return;
+  state.drawerContext = { type: 'account', id: accountKey };
+  $('drawerTitle').textContent = acc.name;
+  $('drawerSub').textContent = `${acc.role.toUpperCase()} · ${acc.sourceCollection}`;
+
+  const digits = normalizePhoneDigits(acc.phone);
+  const relatedOrders = digits ? state.orders.filter((o) => normalizePhoneDigits(o.customerPhone) === digits) : [];
+
+  $('drawerBody').innerHTML = `
+    <article class="card-3d" style="margin-bottom:12px;">
+      <p class="card-meta" style="margin-bottom:0;">
+        ID: <code>${esc(acc.id)}</code><br/>
+        Phone: <strong>${esc(acc.phone || '—')}</strong><br/>
+        Email: <strong>${esc(acc.email || '—')}</strong><br/>
+        Status: <span class="badge ${acc.status === 'blocked' ? 'danger' : 'success'}">${esc(acc.status.toUpperCase())}</span>
+      </p>
+    </article>
+    <article class="card-3d">
+      <h4 class="card-title" style="margin-bottom:8px;">Order History (${relatedOrders.length})</h4>
+      ${relatedOrders.slice(0, 10).map((o) => `
+        <div class="order-row-item">
+          <span><strong>#${esc(o.orderNumber)}</strong> · ${esc(o.status.toUpperCase())}</span>
+          <strong class="mono">${fmtPkr(o.totalPkr)}</strong>
+        </div>`).join('') || '<p class="muted-sm">No linked orders found.</p>'}
+    </article>
+  `;
+  $('detailDrawerBackdrop').classList.remove('hidden');
+}
+
+// =========================================================
+// WORKSPACE EVENT BINDING (ALL MODULES)
+// =========================================================
+function bindWorkspaceEvents(root) {
+  // Global nav shortcuts inside workspace
+  root.querySelectorAll('[data-nav]').forEach((el) => {
+    el.addEventListener('click', () => switchView(el.dataset.nav));
+  });
+  root.querySelectorAll('[data-open-dept]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.activeFoodSection = el.dataset.openDept;
+      switchView('sections');
+    });
+  });
+  root.querySelectorAll('[data-select-dept]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.activeFoodSection = el.dataset.selectDept;
+      renderWorkspaceNow();
+    });
+  });
+  root.querySelector('#selSectionRange')?.addEventListener('change', (e) => {
+    state.sectionDateFilter = e.target.value;
+    renderWorkspaceNow();
+  });
+
+  // ---- POS EVENTS ----
+  root.querySelectorAll('[data-pos-role]').forEach((b) => b.addEventListener('click', () => {
+    state.pos.role = b.dataset.posRole;
+    if (state.pos.role === 'waiter') state.pos.orderType = 'dine_in';
+    renderWorkspaceNow();
+  }));
+  root.querySelectorAll('[data-pos-type]').forEach((b) => b.addEventListener('click', () => {
+    state.pos.orderType = b.dataset.posType;
+    renderWorkspaceNow();
+  }));
+  root.querySelector('#inpPosSearch')?.addEventListener('input', (e) => { state.pos.search = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#selPosCategory')?.addEventListener('change', (e) => { state.pos.category = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#selPosTable')?.addEventListener('change', (e) => { state.pos.tableId = e.target.value; });
+  root.querySelector('#inpPosGuests')?.addEventListener('input', (e) => { state.pos.guestCount = Math.max(1, Number(e.target.value) || 1); });
+  root.querySelector('#inpPosCustName')?.addEventListener('input', (e) => { state.pos.customerName = e.target.value; });
+  root.querySelector('#inpPosCustPhone')?.addEventListener('input', (e) => { state.pos.customerPhone = e.target.value; });
+  root.querySelector('#inpPosAddress')?.addEventListener('input', (e) => { state.pos.deliveryAddress = e.target.value; });
+  root.querySelector('#selPosPayMethod')?.addEventListener('change', (e) => { state.pos.paymentMethod = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#inpPosDiscount')?.addEventListener('input', (e) => { state.pos.discountPkr = Math.max(0, Number(e.target.value) || 0); renderWorkspaceNow(); });
+  root.querySelector('#inpPosTrxId')?.addEventListener('input', (e) => { state.pos.transactionId = e.target.value; });
+  root.querySelector('#inpPosNote')?.addEventListener('input', (e) => { state.pos.note = e.target.value; });
+
+  root.querySelectorAll('[data-pos-add-item]').forEach((b) => b.addEventListener('click', () => {
+    const item = state.menuItems.find((m) => m.id === b.dataset.posAddItem);
+    if (!item) return;
+    const varKey = b.dataset.posVar || '';
+    const v = varKey && Array.isArray(item.variants)
+      ? item.variants.find((x) => (x.variantId || x.id || x.name) === varKey)
+      : null;
+    const unitPrice = toPkrInt(v ? v.pricePkr : item.pricePkr);
+    const existing = state.pos.cart.find((c) => c.itemId === item.id && (c.variantId || '') === (v?.variantId || v?.id || ''));
+    if (existing) {
+      existing.quantity += 1;
+    } else {
+      state.pos.cart.push({
+        itemId: item.id,
+        name: item.name,
+        categoryName: item.categoryName || '',
+        variantId: v?.variantId || v?.id || '',
+        variantName: v?.name || '',
+        unitPricePkr: unitPrice,
+        quantity: 1
+      });
+    }
+    renderWorkspaceNow();
+  }));
+
+  root.querySelectorAll('[data-pos-add-deal]').forEach((b) => b.addEventListener('click', () => {
+    const deal = state.dailyDeals.find((d) => d.id === b.dataset.posAddDeal);
+    if (!deal) return;
+    const existing = state.pos.cart.find((c) => c.itemId === deal.id);
+    if (existing) existing.quantity += 1;
+    else state.pos.cart.push({ itemId: deal.id, name: `DEAL: ${deal.title}`, categoryName: 'Deals', variantId: '', variantName: deal.portionDetails || '', unitPricePkr: deal.dealPricePkr, quantity: 1 });
+    renderWorkspaceNow();
+  }));
+
+  root.querySelectorAll('[data-pos-qty-dec]').forEach((b) => b.addEventListener('click', () => {
+    const idx = Number(b.dataset.posQtyDec);
+    if (!state.pos.cart[idx]) return;
+    state.pos.cart[idx].quantity -= 1;
+    if (state.pos.cart[idx].quantity <= 0) state.pos.cart.splice(idx, 1);
+    renderWorkspaceNow();
+  }));
+  root.querySelectorAll('[data-pos-qty-inc]').forEach((b) => b.addEventListener('click', () => {
+    const idx = Number(b.dataset.posQtyInc);
+    if (!state.pos.cart[idx]) return;
+    state.pos.cart[idx].quantity += 1;
+    renderWorkspaceNow();
+  }));
+  root.querySelector('#btnPosClearCart')?.addEventListener('click', () => {
+    state.pos.cart = [];
+    renderWorkspaceNow();
+  });
+
+  root.querySelector('#btnSubmitPosOrder')?.addEventListener('click', async () => {
+    const pos = state.pos;
+    if (!pos.cart.length) return;
+    const isWaiter = pos.role === 'waiter';
+    const orderType = isWaiter ? 'dine_in' : pos.orderType;
+    if (orderType === 'dine_in' && !pos.tableId) {
+      showToast('Please select a Dining Table for Dine-In order', true);
+      return;
+    }
+    if (orderType === 'delivery' && !pos.deliveryAddress.trim()) {
+      showToast('Delivery address is required', true);
+      return;
+    }
+    const isManualDigital = !isWaiter && (pos.paymentMethod === 'JazzCash' || pos.paymentMethod === 'EasyPaisa');
+    const tableObj = state.tables.find((tb) => tb.id === pos.tableId) || null;
+    const deliveryFee = orderType === 'delivery' ? toPkrInt(state.settings.defaultDeliveryFeePkr) : 0;
+    const totals = computeOrderTotals({
+      items: pos.cart,
+      deliveryFeePkr: deliveryFee,
+      discountPkr: isWaiter ? 0 : toPkrInt(pos.discountPkr),
+      taxPercent: Number(state.settings.taxPercent) || 0
+    });
+    const orderNumber = computeNextOrderNumber(state.orders);
+    const orderId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const idempotencyKey = generateIdempotencyKey('pos_order');
+    const instantPaid = !isWaiter && orderType === 'takeaway' && pos.paymentMethod === 'Cash';
+
+    await dispatchMutation('CREATE_ORDER', orderId, {
+      idempotencyKey,
+      orderNumber,
+      channel: isWaiter ? 'waiter_app' : 'counter_pos',
+      orderType,
+      status: 'new',
+      paymentMethod: isWaiter ? 'Cash' : pos.paymentMethod,
+      paymentStatus: instantPaid ? 'paid' : 'unpaid',
+      paymentVerificationStatus: isManualDigital ? 'pending_review' : (instantPaid ? 'verified' : 'not_required'),
+      transactionId: isManualDigital ? pos.transactionId.trim() : '',
+      tableId: tableObj?.id || '',
+      tableLabel: tableObj?.label || '',
+      guestCount: orderType === 'dine_in' ? pos.guestCount : 1,
+      customerName: pos.customerName.trim() || (tableObj ? `${tableObj.label} Dine-In` : 'Walk-In Guest'),
+      customerPhone: pos.customerPhone.trim(),
+      deliveryAddress: orderType === 'delivery' ? pos.deliveryAddress.trim() : '',
+      note: pos.note.trim(),
+      items: totals.items,
+      subtotalPkr: totals.subtotalPkr,
+      deliveryFeePkr: totals.deliveryFeePkr,
+      discountPkr: totals.discountPkr,
+      taxPkr: totals.taxPkr,
+      totalPkr: totals.totalPkr,
+      paidPkr: instantPaid ? totals.totalPkr : 0,
+      balancePkr: instantPaid ? 0 : totals.totalPkr,
+      schemaVersion: SCHEMA_VERSION
+    }, idempotencyKey);
+
+    state.pos.cart = [];
+    state.pos.customerName = '';
+    state.pos.customerPhone = '';
+    state.pos.deliveryAddress = '';
+    state.pos.transactionId = '';
+    state.pos.note = '';
+    state.pos.discountPkr = 0;
+    showToast(`Order #${orderNumber} synced to Live Orders & KDS${isManualDigital ? ' (Payment proof pending Admin approval)' : ''}`);
+    renderWorkspaceNow();
+  });
+
+  // ---- LIVE ORDERS & KDS EVENTS ----
+  root.querySelector('#inpOrderSearch')?.addEventListener('input', (e) => { state.orderSearch = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#selOrderStatus')?.addEventListener('change', (e) => { state.orderStatusFilter = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#btnExportPdfTop')?.addEventListener('click', exportZReportPrint);
+
+  root.querySelectorAll('[data-kds-station]').forEach((b) => b.addEventListener('click', () => {
+    state.kdsStationFilter = b.dataset.kdsStation;
+    renderWorkspaceNow();
+  }));
+
+  root.querySelectorAll('[data-ord-status]').forEach((b) => b.addEventListener('click', async () => {
+    const ord = state.orders.find((o) => o.id === b.dataset.ordStatus);
+    const next = b.dataset.nextSt;
+    if (!ord || !next) return;
+    if (!canTransitionOrder(ord.status, next) && next !== 'completed') {
+      showToast(`Cannot move #${ord.orderNumber} from ${ord.status} to ${next}`, true);
+      return;
+    }
+    const releaseTable = next === 'completed' && ord.tableId ? ord.tableId : '';
+    await dispatchMutation('UPDATE_ORDER', ord.id, {
+      status: next,
+      ...(releaseTable ? { _releaseTableId: releaseTable } : {}),
+      _auditAction: 'ORDER_STATUS_CHANGED',
+      _auditSummary: `Order #${ord.orderNumber} moved ${ord.status} -> ${next}`
+    });
+    showToast(`Order #${ord.orderNumber} -> ${next.toUpperCase()}`);
+  }));
+
+  root.querySelectorAll('[data-settle-cash]').forEach((b) => b.addEventListener('click', async () => {
+    const ord = state.orders.find((o) => o.id === b.dataset.settleCash);
+    if (!ord) return;
+    await dispatchMutation('UPDATE_ORDER', ord.id, {
+      paymentStatus: 'paid',
+      paidPkr: ord.totalPkr,
+      balancePkr: 0,
+      status: 'completed',
+      _releaseTableId: ord.tableId || '',
+      _auditAction: 'TABLE_SETTLED',
+      _auditSummary: `Settled cash ${fmtPkr(ord.totalPkr)} for #${ord.orderNumber}`
+    });
+    showToast(`Settled #${ord.orderNumber} (${fmtPkr(ord.totalPkr)}) & released table`);
+  }));
+
+  root.querySelectorAll('[data-verify-pay]').forEach((b) => b.addEventListener('click', async () => {
+    const ord = state.orders.find((o) => o.id === b.dataset.verifyPay);
+    if (!ord) return;
+    await dispatchMutation('UPDATE_ORDER', ord.id, {
+      paymentStatus: 'paid',
+      paymentVerificationStatus: 'verified',
+      paidPkr: ord.totalPkr,
+      balancePkr: 0,
+      _auditAction: 'PAYMENT_PROOF_APPROVED',
+      _auditSummary: `Approved ${ord.paymentMethod} TRX ${ord.transactionId || 'proof'} for #${ord.orderNumber}`
+    });
+    showToast(`Approved ${ord.paymentMethod} payment for #${ord.orderNumber}`);
+  }));
+
+  root.querySelectorAll('[data-reject-pay]').forEach((b) => b.addEventListener('click', async () => {
+    const ord = state.orders.find((o) => o.id === b.dataset.rejectPay);
+    if (!ord) return;
+    await dispatchMutation('UPDATE_ORDER', ord.id, {
+      paymentVerificationStatus: 'rejected',
+      _auditAction: 'PAYMENT_PROOF_REJECTED',
+      _auditSummary: `Rejected ${ord.paymentMethod} proof for #${ord.orderNumber}`
+    });
+    showToast(`Rejected payment proof for #${ord.orderNumber}`, true);
+  }));
+
+  root.querySelectorAll('[data-assign-rider]').forEach((b) => b.addEventListener('click', async () => {
+    const orderId = b.dataset.assignRider;
+    const sel = document.getElementById(`assignRiderSel_${orderId}`);
+    const riderId = sel?.value || '';
+    const rider = state.riders.find((r) => r.id === riderId);
+    if (!rider) { showToast('Select an approved rider first', true); return; }
+    await dispatchMutation('ASSIGN_RIDER', orderId, {
+      orderId,
+      rider,
+      assignmentId: `asgn_${orderId}`
+    }, `assign_${orderId}_${rider.id}`);
+    showToast(`Dispatched to ${rider.name}`);
+  }));
+
+  root.querySelectorAll('[data-void-order]').forEach((b) => b.addEventListener('click', async () => {
+    const ord = state.orders.find((o) => o.id === b.dataset.voidOrder);
+    if (!ord) return;
+    await dispatchMutation('UPDATE_ORDER', ord.id, {
+      status: 'cancelled',
+      _releaseTableId: ord.tableId || '',
+      _auditAction: 'ORDER_VOIDED',
+      _auditSummary: `Voided order #${ord.orderNumber}`
+    });
+    showToast(`Order #${ord.orderNumber} voided`);
+  }));
+
+  root.querySelectorAll('[data-refund-order]').forEach((b) => b.addEventListener('click', async () => {
+    const ord = state.orders.find((o) => o.id === b.dataset.refundOrder);
+    if (!ord) return;
+    await dispatchMutation('UPDATE_ORDER', ord.id, {
+      status: 'cancelled',
+      paymentStatus: 'refunded',
+      refundedPkr: ord.paidPkr || ord.totalPkr,
+      _releaseTableId: ord.tableId || '',
+      _auditAction: 'ORDER_REFUNDED',
+      _auditSummary: `Refunded ${fmtPkr(ord.paidPkr || ord.totalPkr)} for #${ord.orderNumber}`
+    });
+    showToast(`Refunded order #${ord.orderNumber}`);
+  }));
+
+  root.querySelectorAll('[data-rawbt-print]').forEach((b) => b.addEventListener('click', () => {
+    const ord = state.orders.find((o) => o.id === b.dataset.rawbtPrint);
+    if (ord) printViaEngine(ord, 'customer');
+  }));
+  root.querySelectorAll('[data-rawbt-kitchen]').forEach((b) => b.addEventListener('click', () => {
+    const ord = state.orders.find((o) => o.id === b.dataset.rawbtKitchen);
+    if (ord) printViaEngine(ord, 'kitchen');
+  }));
+  root.querySelectorAll('[data-inspect-order]').forEach((b) => b.addEventListener('click', () => openOrderDrawer(b.dataset.inspectOrder)));
+  root.querySelectorAll('[data-inspect-account]').forEach((b) => b.addEventListener('click', () => openAccountDrawer(b.dataset.inspectAccount)));
+
+  // ---- RIDERS & RIDER TERMINAL ----
+  root.querySelectorAll('[data-verify-cod]').forEach((b) => b.addEventListener('click', async () => {
+    const id = b.dataset.verifyCod;
+    const inp = document.getElementById(`codRecv_${id}`);
+    const receivedPkr = Math.max(0, toPkrInt(inp?.value || 0));
+    await dispatchMutation('VERIFY_COD', id, { receivedPkr }, `verify_cod_${id}`);
+    showToast(`Verified COD cash receipt (${fmtPkr(receivedPkr)})`);
+  }));
+  root.querySelectorAll('[data-resolve-sos]').forEach((b) => b.addEventListener('click', async () => {
+    await dispatchMutation('RESOLVE_SOS', b.dataset.resolveSos, {});
+    showToast('Rider SOS marked resolved');
+  }));
+  root.querySelector('#selRiderTerminalProfile')?.addEventListener('change', (e) => {
+    state.riderTerminal.selectedRiderId = e.target.value;
+    renderWorkspaceNow();
+  });
+  root.querySelector('#btnToggleRiderNight')?.addEventListener('click', () => {
+    state.riderTerminal.nightMode = !state.riderTerminal.nightMode;
+    renderWorkspaceNow();
+  });
+  root.querySelectorAll('[data-rider-duty]').forEach((b) => b.addEventListener('click', async () => {
+    const r = state.riders.find((x) => x.id === b.dataset.riderDuty);
+    if (!r) return;
+    await dispatchMutation('RIDER_DUTY', r.id, { isOnline: !r.isOnline });
+    showToast(`${r.name} is now ${!r.isOnline ? 'ON DUTY' : 'OFFLINE'}`);
+  }));
+  root.querySelectorAll('[data-rider-sos]').forEach((b) => b.addEventListener('click', async () => {
+    const r = state.riders.find((x) => x.id === b.dataset.riderSos);
+    if (!r) return;
+    await dispatchMutation('RIDER_SOS', `sos_${Date.now()}`, {
+      riderId: r.id, riderName: r.name, riderPhone: r.phone || '',
+      reason: 'Emergency Assistance Requested', note: 'Triggered from Rider Terminal',
+      lat: r.lastLat || 32.5861, lng: r.lastLng || 73.4917
+    });
+    showToast(`SOS alert broadcast for ${r.name}`, true);
+  }));
+  root.querySelectorAll('[data-rider-step]').forEach((b) => b.addEventListener('click', async () => {
+    await dispatchMutation('RIDER_STEP', b.dataset.riderStep, { step: b.dataset.step });
+    showToast(`Delivery status updated -> ${b.dataset.step.replace('_', ' ').toUpperCase()}`);
+  }));
+  root.querySelectorAll('[data-rider-submit-cod]').forEach((b) => b.addEventListener('click', async () => {
+    await dispatchMutation('RIDER_SUBMIT_COD', b.dataset.riderSubmitCod, {}, `submit_cod_${b.dataset.riderSubmitCod}`);
+    showToast('COD submitted — Counter Admin can now verify cash handover');
+  }));
+
+  // ---- INVENTORY ----
+  root.querySelector('#formAddInventory')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('inpInvName')?.value.trim();
+    if (!name) return;
+    await dispatchMutation('SAVE_INVENTORY', `inv_${Date.now()}`, {
+      name,
+      category: $('selInvCat')?.value || 'Kitchen',
+      unit: $('inpInvUnit')?.value.trim() || 'kg',
+      stockQty: Number($('inpInvQty')?.value) || 0,
+      reorderLevel: Number($('inpInvReorder')?.value) || 5,
+      unitCostPkr: toPkrInt($('inpInvCost')?.value || 0),
+      wastageQty: 0
+    });
+    showToast(`Added ${name} to inventory`);
+  });
+  root.querySelectorAll('[data-inv-adj]').forEach((b) => b.addEventListener('click', async () => {
+    await dispatchMutation('SAVE_INVENTORY', b.dataset.invAdj, { _delta: Number(b.dataset.invDelta) || 0 });
+    showToast('Stock level updated');
+  }));
+  root.querySelectorAll('[data-inv-waste]').forEach((b) => b.addEventListener('click', async () => {
+    await dispatchMutation('SAVE_INVENTORY', b.dataset.invWaste, { _waste: 1 });
+    showToast('Logged 1 unit kitchen wastage');
+  }));
+
+  // ---- MENU & DEALS ----
+  root.querySelector('#inpMenuSearch')?.addEventListener('input', (e) => { state.menuSearch = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#selMenuCatFilter')?.addEventListener('change', (e) => { state.menuCatFilter = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#btnCancelMenuEdit')?.addEventListener('click', () => { state.editingMenuId = null; renderWorkspaceNow(); });
+  root.querySelector('#btnAddVariantRow')?.addEventListener('click', () => {
+    const c = $('variantsContainer');
+    if (!c) return;
+    const row = document.createElement('div');
+    row.className = 'variant-row-edit';
+    row.style.cssText = 'display:flex;gap:6px;';
+    row.innerHTML = `<input type="text" class="input-3d var-name" placeholder="Half / Full / Large" /><input type="number" class="input-3d var-price" placeholder="Price" min="0" style="max-width:120px;" /><button type="button" class="btn-3d btn-danger-3d sm btn-rm-var">X</button>`;
+    row.querySelector('.btn-rm-var').addEventListener('click', () => row.remove());
+    c.appendChild(row);
+  });
+  root.querySelectorAll('.btn-rm-var').forEach((b) => b.addEventListener('click', () => b.closest('.variant-row-edit')?.remove()));
+  root.querySelector('#formMenuCrud')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('inpMenuName')?.value.trim();
+    if (!name) return;
+    const variants = [...root.querySelectorAll('.variant-row-edit')].map((r, i) => ({
+      variantId: `var_${i + 1}`,
+      id: `var_${i + 1}`,
+      name: r.querySelector('.var-name')?.value.trim() || '',
+      pricePkr: toPkrInt(r.querySelector('.var-price')?.value || 0),
+      available: true
+    })).filter((v) => v.name);
+
+    let imageDataUrl = $('inpMenuExistingImg')?.value || '';
+    const file = $('inpMenuFile')?.files?.[0];
+    if (file) {
+      imageDataUrl = await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => resolve(imageDataUrl);
+        reader.readAsDataURL(file);
+      });
+    }
+    const id = state.editingMenuId || `item_${Date.now()}`;
+    await dispatchMutation('SAVE_MENU', id, {
+      name,
+      categoryName: $('selMenuCat')?.value || 'Pakistani Food',
+      department: $('selMenuDept')?.value || 'pakistani',
+      kitchenStation: $('selMenuDept')?.value || 'pakistani',
+      pricePkr: toPkrInt($('inpMenuPrice')?.value || 0),
+      description: $('inpMenuDesc')?.value.trim() || '',
+      imageDataUrl,
+      variants,
+      available: Boolean($('chkMenuAvail')?.checked),
+      onlineVisible: true,
+      schemaVersion: SCHEMA_VERSION
+    });
+    state.editingMenuId = null;
+    showToast(`Saved "${name}" across Admin, POS & Customer Menu`);
+  });
+  root.querySelectorAll('[data-edit-menu]').forEach((b) => b.addEventListener('click', () => { state.editingMenuId = b.dataset.editMenu; renderWorkspaceNow(); }));
+  root.querySelectorAll('[data-toggle-menu]').forEach((b) => b.addEventListener('click', async () => {
+    const it = state.menuItems.find((m) => m.id === b.dataset.toggleMenu);
+    if (!it) return;
+    const nextAvail = b.dataset.cur !== '1';
+    await dispatchMutation('SAVE_MENU', it.id, { ...it, available: nextAvail });
+    showToast(`${it.name} marked ${nextAvail ? 'Available' : 'Out of Stock'}`);
+  }));
+  root.querySelectorAll('[data-delete-menu]').forEach((b) => b.addEventListener('click', async () => {
+    await dispatchMutation('DELETE_MENU', b.dataset.deleteMenu, {});
+    showToast('Menu item deleted');
+  }));
+
+  root.querySelector('#formAddDeal')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const title = $('inpDealTitle')?.value.trim();
+    if (!title) return;
+    await dispatchMutation('SAVE_DEAL', `deal_${Date.now()}`, {
+      title,
+      description: $('inpDealDesc')?.value.trim() || '',
+      originalPricePkr: toPkrInt($('inpDealOrig')?.value || 0),
+      dealPricePkr: toPkrInt($('inpDealPrice')?.value || 0),
+      isActive: true,
+      onlineAvailable: true
+    });
+    showToast(`Published daily deal "${title}"`);
+  });
+  root.querySelectorAll('[data-toggle-deal]').forEach((b) => b.addEventListener('click', async () => {
+    const d = state.dailyDeals.find((x) => x.id === b.dataset.toggleDeal);
+    if (!d) return;
+    await dispatchMutation('SAVE_DEAL', d.id, { ...d, isActive: b.dataset.cur !== '1' });
+    showToast(`Deal "${d.title}" updated`);
+  }));
+  root.querySelectorAll('[data-delete-deal]').forEach((b) => b.addEventListener('click', async () => {
+    await dispatchMutation('DELETE_DEAL', b.dataset.deleteDeal, {});
+    showToast('Deal removed');
+  }));
+
+  // ---- TABLES & QR ----
+  root.querySelector('#formAddTable')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const label = $('inpNewTableLabel')?.value.trim();
+    if (!label) return;
+    const id = `table_${Date.now()}`;
+    await dispatchMutation('SAVE_TABLE', id, {
+      id, tableId: id, code: label.replace(/\s+/g, '').slice(0, 6).toUpperCase(),
+      label, zone: $('selNewTableZone')?.value || 'Hall', capacity: Number($('inpNewTableCap')?.value) || 4,
+      status: 'available', isActive: true
+    });
+    showToast(`Added ${label}`);
+  });
+  root.querySelector('#btnSeed10Tables')?.addEventListener('click', async () => {
+    for (let i = 1; i <= 10; i++) {
+      const id = `table_${i}`;
+      if (!state.tables.some((x) => x.id === id)) {
+        await dispatchMutation('SAVE_TABLE', id, {
+          id, tableId: id, code: `T${i}`, label: `Table ${i}`,
+          zone: i <= 6 ? 'Hall' : i <= 8 ? '2nd Floor' : 'VIP Family',
+          capacity: i >= 9 ? 8 : 4, status: 'available', isActive: true
+        });
+      }
+    }
+    showToast('10 dining tables ensured');
+  });
+  root.querySelector('#btnPrintAllQrs')?.addEventListener('click', () => printTableQrs(state.tables));
+  root.querySelectorAll('[data-print-qr]').forEach((b) => b.addEventListener('click', () => {
+    const tb = state.tables.find((x) => x.id === b.dataset.printQr);
+    if (tb) printTableQrs([tb]);
+  }));
+  root.querySelectorAll('[data-release-table]').forEach((b) => b.addEventListener('click', async () => {
+    const tb = state.tables.find((x) => x.id === b.dataset.releaseTable);
+    if (!tb) return;
+    await dispatchMutation('SAVE_TABLE', tb.id, { ...tb, status: 'available', activeOrderId: '', guestCount: 0 });
+    showToast(`${tb.label} released`);
+  }));
+  root.querySelectorAll('[data-delete-table]').forEach((b) => b.addEventListener('click', async () => {
+    await dispatchMutation('DELETE_TABLE', b.dataset.deleteTable, {});
+    showToast('Table removed');
+  }));
+
+  // ---- PARCHI & PRINT QUEUE ----
+  const syncParchiLivePreview = () => {
+    const pre = $('parchiLivePreview');
+    if (pre) pre.textContent = renderReceiptPreviewText(getSampleOrder(), state.parchi, state.settings, state.parchiPreviewMode);
+  };
+  [['pHeaderTitle', 'headerTitle'], ['pHeaderSubtitle', 'headerSubtitle'], ['pPhoneOverride', 'phoneOverride'],
+   ['pKitchenHeading', 'kitchenHeading'], ['pTopBanner', 'topBanner'], ['pUrduGreeting', 'urduGreeting'],
+   ['pFooterMessage', 'footerMessage']].forEach(([elId, key]) => {
+    root.querySelector(`#${elId}`)?.addEventListener('input', (e) => {
+      state.parchi[key] = e.target.value;
+      syncParchiLivePreview();
+    });
+  });
+  root.querySelectorAll('[data-parchi-toggle]').forEach((chk) => chk.addEventListener('change', () => {
+    state.parchi.features[chk.dataset.parchiToggle] = chk.checked;
+    syncParchiLivePreview();
+  }));
+  root.querySelectorAll('[data-sec-move]').forEach((b) => b.addEventListener('click', () => {
+    const idx = Number(b.dataset.secMove);
+    const dir = Number(b.dataset.dir);
+    const target = idx + dir;
+    if (target < 0 || target >= state.parchi.sectionOrder.length) return;
+    const arr = [...state.parchi.sectionOrder];
+    [arr[idx], arr[target]] = [arr[target], arr[idx]];
+    state.parchi.sectionOrder = arr;
+    renderWorkspaceNow();
+  }));
+  root.querySelectorAll('[data-preview-mode]').forEach((b) => b.addEventListener('click', () => {
+    state.parchiPreviewMode = b.dataset.previewMode;
+    renderWorkspaceNow();
+  }));
+  root.querySelector('#btnSaveParchi')?.addEventListener('click', async () => {
+    await dispatchMutation('SAVE_PARCHI', 'parchiLayout', state.parchi);
+    showToast('Parchi layout saved & synced');
+  });
+  root.querySelector('#btnResetParchi')?.addEventListener('click', () => {
+    state.parchi = mergeParchiConfig(DEFAULT_PARCHI);
+    renderWorkspaceNow();
+    showToast('Reset to default parchi layout');
+  });
+  root.querySelector('#btnTestPrintSample')?.addEventListener('click', () => printViaEngine(getSampleOrder(), state.parchiPreviewMode));
+  root.querySelector('#btnSimulatePrintFail')?.addEventListener('click', () => printViaEngine(getSampleOrder(), state.parchiPreviewMode, true));
+  root.querySelectorAll('[data-retry-print]').forEach((b) => b.addEventListener('click', () => {
+    const job = state.printQueue.getAll().find((j) => j.id === b.dataset.retryPrint);
+    if (job) executePrintJob(job);
+  }));
+
+  // ---- Z-REPORT & EXPENSES ----
+  root.querySelector('#selReportRange')?.addEventListener('change', (e) => { state.reportDateFilter = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#btnExportZPdf')?.addEventListener('click', exportZReportPrint);
+  root.querySelector('#btnSaveOpeningCash')?.addEventListener('click', () => {
+    state.openingCashDrawer = Math.max(0, toPkrInt($('inpOpeningCash')?.value || 0));
+    localStorage.setItem('dera_opening_cash', String(state.openingCashDrawer));
+    showToast(`Opening float updated to ${fmtPkr(state.openingCashDrawer)}`);
+    renderWorkspaceNow();
+  });
+  root.querySelector('#formAddExpense')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const title = $('inpExpTitle')?.value.trim();
+    const amountPkr = toPkrInt($('inpExpAmount')?.value || 0);
+    if (!title || amountPkr <= 0) return;
+    await dispatchMutation('ADD_EXPENSE', `exp_${Date.now()}`, {
+      title, amountPkr, recordedByUid: state.user?.uid || 'owner_local_admin'
+    });
+    showToast(`Logged expense: ${title} (${fmtPkr(amountPkr)})`);
+  });
+
+  // ---- ACCOUNTS & RBAC ----
+  root.querySelector('#acctSearchInput')?.addEventListener('input', (e) => { state.accountSearch = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#acctCatFilter')?.addEventListener('change', (e) => { state.accountCategoryFilter = e.target.value; renderWorkspaceNow(); });
+  root.querySelector('#acctStatusFilter')?.addEventListener('change', (e) => { state.accountStatusFilter = e.target.value; renderWorkspaceNow(); });
+
+  root.querySelector('#formAddStaff')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('inpStaffName')?.value.trim();
+    const contact = $('inpStaffContact')?.value.trim();
+    const role = $('selStaffRole')?.value || 'waiter';
+    const shift = $('inpStaffShift')?.value.trim() || '';
+    if (!name || !contact) return;
+    const isEmail = contact.includes('@');
+    const col = role === 'rider' ? 'riders' : role === 'admin' ? 'admins' : 'waiters';
+    const id = `${role}_${Date.now()}`;
+    await dispatchMutation('SAVE_STAFF', id, {
+      _col: col,
+      data: {
+        uid: id, name, role,
+        email: isEmail ? contact : '', phone: isEmail ? '' : contact,
+        shift, bike: role === 'rider' ? shift : '',
+        approvalStatus: 'approved', status: 'approved', active: true, blocked: false, isOnline: true
+      }
+    });
+    showToast(`Added ${name} (${role.toUpperCase()})`);
+  });
+
+  root.querySelectorAll('[data-rbac-toggle]').forEach((b) => b.addEventListener('click', async () => {
+    const id = b.dataset.rbacToggle;
+    const col = b.dataset.rbacCol;
+    const nextStatus = b.dataset.rbacCur === 'approved' ? 'suspended' : 'approved';
+    const list = col === 'riders' ? state.riders : col === 'admins' ? state.adminsList : state.waiters;
+    const existing = list.find((x) => x.id === id) || { id };
+    await dispatchMutation('SAVE_STAFF', id, {
+      _col: col,
+      data: { ...existing, approvalStatus: nextStatus, status: nextStatus, blocked: nextStatus !== 'approved', active: nextStatus === 'approved' }
+    });
+    showToast(`Access status updated -> ${nextStatus.toUpperCase()}`);
+  }));
+
+  // ---- HYBRID AI MANAGER ----
+  const handleAiPrompt = (promptText) => {
+    const q = promptText.trim();
+    if (!q) return;
+    state.aiMessages.push({ role: 'user', text: q });
+    const lower = q.toLowerCase();
+
     const rec = reconcileFinancialReport({
       orders: state.orders.filter((o) => isWithinFilter(o.createdAt, 'today')),
       expenses: state.expenses.filter((e) => isWithinFilter(e.createdAt, 'today')),
       assignments: state.assignments,
       openingCashPkr: state.openingCashDrawer
     });
-    const custSummary = state.orders.slice(0, 30).map((o, i) => `${i + 1}. ${o.customerName || 'Walk-in'} (${o.customerPhone || 'No phone'}) — ${fmtPkr(o.totalPkr)} [${o.status}]`).join('\n');
-    const ridersStr = state.riders.map((r) => `${r.name} [${r.approvalStatus}, ${r.isOnline ? 'online' : 'offline'}]`).join(', ');
-    const staffStr = state.waiters.map((w) => `${w.name} (${w.role || 'waiter'}) [${w.status || 'pending'}]`).join(', ');
 
-    const contextSummary = `4 Food Sections (${state.sectionDateFilter}): Tandoor=${dept.tandoor.qty} (${fmtPkr(dept.tandoor.sales)}), BBQ=${dept.bbq.qty} (${fmtPkr(dept.bbq.sales)}), FastFood=${dept.fast_food.qty} (${fmtPkr(dept.fast_food.sales)}), Pakistani=${dept.pakistani.qty} (${fmtPkr(dept.pakistani.sales)}).
-Today Reconciled: Orders=${rec.totalOrders}, Paid=${fmtPkr(rec.paidTotalPkr)}, Unpaid=${fmtPkr(rec.unpaidBalancePkr)}, Expenses=${fmtPkr(rec.expensesPkr)}, Drawer=${fmtPkr(rec.expectedCashDrawerPkr)}.
-Riders: ${ridersStr || 'None'}. Staff: ${staffStr || 'None'}.`;
-
-    let reply = '';
-    let proposedAction = null;
-
-    if (state.settings.aiBackendEndpoint && state.user) {
-      try {
-        const idToken = await state.user.getIdToken();
-        const res = await fetch(state.settings.aiBackendEndpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`
-          },
-          body: JSON.stringify({
-            data: {
-              prompt: userMsg,
-              contextSummary,
-              model: state.settings.aiModel || 'gemini-2.5-flash'
-            }
-          })
-        });
-        if (!res.ok) throw new Error(`Backend HTTP ${res.status}`);
-        const json = await res.json();
-        const payload = json.result || json;
-        reply = payload.replyText || 'No response from AI backend.';
-        proposedAction = payload.proposedAction || null;
-      } catch (err) {
-        reply = `Protected AI backend unreachable (${err.message}). Using local operations analytics fallback.\n\n` + buildLocalAiReply(userMsg, dept, rec, custSummary);
-        proposedAction = detectLocalProposedAction(userMsg);
-      }
+    if (/void|refund|delete|approve all|reset/.test(lower)) {
+      state.pendingAiAction = {
+        summary: `Sensitive action requested: "${q}". Per Dera Shanwari Hybrid AI policy, an authorized Admin must explicitly confirm before execution.`,
+        run: async () => {
+          addLocalAudit('AI_CONFIRMED_ACTION', 'ai', 'manager', `Admin confirmed AI review for: ${q}`);
+          state.aiMessages.push({ role: 'assistant', text: 'Confirmation logged in Audit Log. Use the dedicated Orders / Riders control to complete individual financial approvals safely.' });
+        }
+      };
+      state.aiMessages.push({ role: 'assistant', text: 'This involves a sensitive operational/financial action. Please confirm below to proceed.' });
+    } else if (/stock|inventory|low/.test(lower)) {
+      const lows = state.inventory.filter((it) => Number(it.stockQty) <= Number(it.reorderLevel));
+      state.aiMessages.push({
+        role: 'assistant',
+        text: lows.length
+          ? `Low-stock alert (${lows.length} items):\n` + lows.map((i) => `• ${i.name}: ${i.stockQty} ${i.unit} (reorder at ${i.reorderLevel} ${i.unit})`).join('\n')
+          : 'All tracked kitchen and tandoor ingredients are above reorder levels.'
+      });
+    } else if (/proof|jazzcash|easypaisa/.test(lower)) {
+      const proofs = state.orders.filter((o) => o.paymentVerificationStatus === 'pending_review' && o.paymentStatus !== 'paid');
+      state.aiMessages.push({
+        role: 'assistant',
+        text: proofs.length
+          ? `Pending manual payment proofs (${proofs.length}):\n` + proofs.map((o) => `• #${o.orderNumber} — ${o.paymentMethod} TRX ${o.transactionId || 'N/A'} (${fmtPkr(o.totalPkr)})`).join('\n')
+          : 'No unverified JazzCash/EasyPaisa payment proofs pending.'
+      });
     } else {
-      reply = buildLocalAiReply(userMsg, dept, rec, custSummary);
-      proposedAction = detectLocalProposedAction(userMsg);
-    }
-
-    if (proposedAction) {
-      if (proposedAction.type === 'GENERATE_PDF_REPORT') {
-        generatePdfReport('AI Requested Daily Report');
-        reply += '\n[PDF Print Window Opened]';
-      } else {
-        // NEVER auto-execute sensitive actions — queue for explicit Admin confirmation + audit log
-        state.pendingAiAction = proposedAction;
-        await logAudit({
-          actionType: 'AI_ACTION_PROPOSED',
-          targetCollection: 'ai',
-          targetId: proposedAction.type,
-          summary: `AI proposed ${proposedAction.type} for "${proposedAction.targetName}" — awaiting Admin confirmation`,
-          metadata: { prompt: userMsg, proposedAction }
-        });
-        reply += `\n[Confirmation Required: Please approve or reject "${proposedAction.type}" below before execution.]`;
-      }
-    }
-
-    state.aiChat.push({ role: 'bot', text: reply });
-    state.aiLoading = false;
-    renderWorkspace();
-  }
-
-  function buildLocalAiReply(userMsg, dept, rec, custSummary) {
-    const q = userMsg.toLowerCase();
-    if (q.includes('tandoor') || q.includes('bbq') || q.includes('bar') || q.includes('fast') || q.includes('pakistani') || q.includes('section')) {
-      return `4 Food Sections Sales (${state.sectionDateFilter}):\n• Tandoor: ${dept.tandoor.qty} items (${fmtPkr(dept.tandoor.sales)})\n• Bar B Q: ${dept.bbq.qty} items (${fmtPkr(dept.bbq.sales)})\n• Fast Food: ${dept.fast_food.qty} items (${fmtPkr(dept.fast_food.sales)})\n• Pakistani Food: ${dept.pakistani.qty} items (${fmtPkr(dept.pakistani.sales)})`;
-    }
-    if (q.includes('pdf') || q.includes('report')) {
-      return 'Daily reconciled PDF Report tayyar ki ja rahi hai.';
-    }
-    if (q.includes('suspend') || q.includes('unsuspend') || q.includes('approve')) {
-      return 'Sensitive account action detect hua hai. Security policy ke mutabiq neeche Confirmation button par click kar ke confirm karein.';
-    }
-    if (q.includes('customer') || q.includes('naam') || q.includes('kitne')) {
-      return `Total ${state.orders.length} orders record hue hain:\n${custSummary || 'Abhi koi order nahi'}`;
-    }
-    return `Live Reconciled Summary (Today):\n• Orders: ${rec.totalOrders} | Paid: ${fmtPkr(rec.paidTotalPkr)} | Unpaid: ${fmtPkr(rec.unpaidBalancePkr)}\n• Expenses: ${fmtPkr(rec.expensesPkr)} | Expected Drawer: ${fmtPkr(rec.expectedCashDrawerPkr)}\n• Tandoor: ${dept.tandoor.qty} | BBQ: ${dept.bbq.qty} | Fast Food: ${dept.fast_food.qty} | Pakistani: ${dept.pakistani.qty}\n(Protected Cloud Function endpoint configure kar ke full Gemini AI activate karein.)`;
-  }
-
-  function detectLocalProposedAction(userMsg) {
-    const q = userMsg.toLowerCase();
-    if (q.includes('pdf') || q.includes('report')) {
-      return { type: 'GENERATE_PDF_REPORT', targetName: 'Executive Report', reason: 'Admin request' };
-    }
-    if (q.includes('suspend') || q.includes('unsuspend')) {
-      const unsusp = q.includes('unsuspend') || q.includes('approve');
-      const rider = state.riders.find((r) => r.name && q.includes(r.name.split(' ')[0].toLowerCase()));
-      if (rider) {
-        return {
-          type: unsusp ? 'UNSUSPEND_RIDER' : 'SUSPEND_RIDER',
-          targetName: rider.name,
-          targetId: rider.id,
-          reason: userMsg
-        };
-      }
-      const staff = state.waiters.find((w) => w.name && q.includes(w.name.split(' ')[0].toLowerCase()));
-      if (staff) {
-        return {
-          type: unsusp ? 'UNSUSPEND_STAFF' : 'SUSPEND_STAFF',
-          targetName: staff.name,
-          targetId: staff.id,
-          reason: userMsg
-        };
-      }
-    }
-    return null;
-  }
-
-  async function executeConfirmedAiAction(action) {
-    if (!action || !action.type) return;
-    if (action.type === 'SUSPEND_RIDER' || action.type === 'UNSUSPEND_RIDER') {
-      const next = action.type === 'SUSPEND_RIDER' ? 'suspended' : 'approved';
-      const r = state.riders.find((x) => x.id === action.targetId || String(x.name || '').toLowerCase().includes(String(action.targetName || '').toLowerCase()));
-      if (!r) throw new Error(`Rider "${action.targetName}" not found`);
-      await updateDoc(doc(db, 'riders', r.id), {
-        status: next,
-        approvalStatus: next,
-        updatedAt: serverTimestamp()
+      state.aiMessages.push({
+        role: 'assistant',
+        text: `Today Operations Snapshot:\n• Orders: ${rec.totalOrders} (${state.orders.filter((o) => o.status === 'new' || o.status === 'preparing').length} active in KDS)\n• Verified Paid Sales: ${fmtPkr(rec.paidTotalPkr)} | Unpaid: ${fmtPkr(rec.unpaidBalancePkr)}\n• COD Pending with Riders: ${fmtPkr(rec.codWithRiderPkr + rec.codSubmittedPkr)}\n• Expected Cash Drawer: ${fmtPkr(rec.expectedCashDrawerPkr)}`
       });
-      await logAudit({
-        actionType: 'AI_ACTION_CONFIRMED',
-        targetCollection: 'riders',
-        targetId: r.id,
-        summary: `Admin confirmed AI ${action.type}: ${r.name} -> ${next.toUpperCase()}`,
-        metadata: { action }
-      });
-      state.aiChat.push({ role: 'bot', text: `Confirmed & Executed: Rider ${r.name} -> ${next.toUpperCase()} (Audit logged).` });
-      return;
     }
-    if (action.type === 'SUSPEND_STAFF' || action.type === 'UNSUSPEND_STAFF') {
-      const next = action.type === 'SUSPEND_STAFF' ? 'suspended' : 'approved';
-      const w = state.waiters.find((x) => x.id === action.targetId || String(x.name || '').toLowerCase().includes(String(action.targetName || '').toLowerCase()));
-      if (!w) throw new Error(`Staff "${action.targetName}" not found`);
-      await updateDoc(doc(db, 'waiters', w.id), {
-        status: next,
-        approvalStatus: next,
-        updatedAt: serverTimestamp()
-      });
-      await logAudit({
-        actionType: 'AI_ACTION_CONFIRMED',
-        targetCollection: 'waiters',
-        targetId: w.id,
-        summary: `Admin confirmed AI ${action.type}: ${w.name} -> ${next.toUpperCase()}`,
-        metadata: { action }
-      });
-      state.aiChat.push({ role: 'bot', text: `Confirmed & Executed: Staff ${w.name} -> ${next.toUpperCase()} (Audit logged).` });
-    }
-  }
+    renderWorkspaceNow();
+  };
 
-  // ---------------- FIREBASE LIVE SYNC ----------------
-  function stopListeners() {
-    unsubs.forEach((fn) => { try { fn(); } catch (_) {} });
-    unsubs = [];
-  }
+  root.querySelectorAll('[data-ai-prompt]').forEach((b) => b.addEventListener('click', () => handleAiPrompt(b.dataset.aiPrompt)));
+  root.querySelector('#formAiQuery')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const inp = $('inpAiPrompt');
+    if (inp?.value) handleAiPrompt(inp.value);
+  });
+  root.querySelector('#btnConfirmAiAction')?.addEventListener('click', async () => {
+    const act = state.pendingAiAction;
+    state.pendingAiAction = null;
+    if (act) await act.run();
+    renderWorkspaceNow();
+  });
+  root.querySelector('#btnCancelAiAction')?.addEventListener('click', () => {
+    state.pendingAiAction = null;
+    renderWorkspaceNow();
+  });
 
-  function onSnapError(label) {
-    return (err) => {
-      console.error(`Firestore listener error (${label}):`, err);
-      state.syncError = `${label}: ${err.message || 'Permission/network error'}`;
-      updateSyncBanner();
+  // ---- SETTINGS ----
+  root.querySelector('#formSettings')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const width = $('setPaperWidth')?.value === '80' ? '80' : '58';
+    const nextSettings = {
+      restaurantName: $('setName')?.value.trim() || DEFAULT_SETTINGS.restaurantName,
+      urduName: $('setUrduName')?.value.trim() || DEFAULT_SETTINGS.urduName,
+      phone: $('setPhone')?.value.trim() || DEFAULT_SETTINGS.phone,
+      businessHours: $('setHours')?.value.trim() || DEFAULT_SETTINGS.businessHours,
+      address: $('setAddress')?.value.trim() || DEFAULT_SETTINGS.address,
+      defaultDeliveryFeePkr: toPkrInt($('setDeliveryFee')?.value || 0),
+      taxPercent: Number($('setTaxPercent')?.value) || 0,
+      paperWidthPreset: width,
+      paperChars: PAPER_PRESETS[width].chars,
+      printerEngine: $('setPrinterEngine')?.value || 'browser_print',
+      jazzCashNumber: $('setJazzCash')?.value.trim() || '',
+      easyPaisaNumber: $('setEasyPaisa')?.value.trim() || '',
+      customerAppUrl: $('setCustUrl')?.value.trim() || DEFAULT_CUSTOMER_WEBSITE_URL,
+      autoPrintWebOrders: Boolean($('setAutoPrint')?.checked)
     };
-  }
+    await dispatchMutation('SAVE_SETTINGS', 'default', nextSettings);
+    $('storeHoursText').textContent = nextSettings.businessHours;
+    showToast('Settings saved & synced');
+  });
+  root.querySelector('#btnResetLocalDemo')?.addEventListener('click', () => {
+    const fresh = createSeedRestaurantData();
+    saveLocalStore(fresh);
+    hydrateFromLocalSnapshot(fresh);
+    showToast('Local operational data reset to fresh seed');
+    renderWorkspaceNow();
+  });
+}
 
-  function markSyncedNow() {
-    state.dataLoaded = true;
-    state.lastSyncAt = Date.now();
-    state.syncError = '';
-    updateSyncBanner();
-  }
+// =========================================================
+// BOOTSTRAP & AUTHENTICATION
+// =========================================================
+function bindShellControls() {
+  $('btnOpenSidebar')?.addEventListener('click', () => {
+    $('sidebarDrawer')?.classList.add('open');
+    $('sidebarBackdrop')?.classList.remove('hidden');
+  });
+  $('btnCloseSidebar')?.addEventListener('click', () => {
+    $('sidebarDrawer')?.classList.remove('open');
+    $('sidebarBackdrop')?.classList.add('hidden');
+  });
+  $('sidebarBackdrop')?.addEventListener('click', () => {
+    $('sidebarDrawer')?.classList.remove('open');
+    $('sidebarBackdrop')?.classList.add('hidden');
+  });
+  $('btnCloseDrawer')?.addEventListener('click', () => {
+    $('detailDrawerBackdrop')?.classList.add('hidden');
+    state.drawerContext = null;
+  });
+  $('detailDrawerBackdrop')?.addEventListener('click', (e) => {
+    if (e.target === $('detailDrawerBackdrop')) {
+      $('detailDrawerBackdrop').classList.add('hidden');
+      state.drawerContext = null;
+    }
+  });
+  $('btnOpenSyncDrawer')?.addEventListener('click', openSyncDrawer);
+  $('btnToggleTheme')?.addEventListener('click', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark'));
+  $('btnToggleLang')?.addEventListener('click', () => applyLanguage(state.lang === 'ur' ? 'en' : 'ur'));
+  $('btnTopRawBtTest')?.addEventListener('click', () => printViaEngine(getSampleOrder(), 'customer'));
+  $('btnQuickNewOrder')?.addEventListener('click', () => switchView('pos'));
+  document.querySelectorAll('#bottomMobileNav [data-nav]').forEach((b) => b.addEventListener('click', () => switchView(b.dataset.nav)));
 
-  function startRealtimeListeners() {
+  $('btnSignOut')?.addEventListener('click', async () => {
     stopListeners();
-    let initialLoaded = false;
+    if (state.runtimeMode === 'firebase' && fb?.auth && fb?.authApi) {
+      try { await fb.authApi.signOut(fb.auth); } catch (_) {}
+    }
+    state.runtimeMode = 'idle';
+    $('appShell').classList.add('hidden');
+    $('authGateOverlay').classList.remove('hidden');
+  });
 
-    const uOrders = onSnapshot(query(collection(db, 'orders'), limit(400)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push(normalizeOrder(d.id, d.data() || {})));
-      arr.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  $('btnEnterLocalMode')?.addEventListener('click', startLocalOperationalMode);
 
-      if (initialLoaded && state.settings.autoPrintWebOrders) {
-        arr.forEach((ord) => {
-          if (ord.channel === 'customer_web' && ord.status === 'new' && !state.autoPrintedOrderIds.has(ord.id)) {
-            state.autoPrintedOrderIds.add(ord.id);
-            try { localStorage.setItem('dera_autoprinted_ids_v1', JSON.stringify([...state.autoPrintedOrderIds].slice(-200))); } catch (_) {}
-            handleOrderPrint(ord, 'both');
-          }
-        });
-      }
-      initialLoaded = true;
-      state.orders = arr;
-      markSyncedNow();
-      renderWorkspace();
-    }, onSnapError('orders'));
+  window.addEventListener('online', async () => {
+    if (!state.simulatedOffline && syncCoord) {
+      await syncCoord.flushNow({ force: true });
+      if (state.runtimeMode === 'firebase') startFirebaseListeners();
+      updateSyncIndicators();
+    }
+  });
+  window.addEventListener('offline', () => updateSyncIndicators());
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === LOCAL_STORE_KEY && state.runtimeMode === 'local') {
+      hydrateFromLocalSnapshot(loadLocalStore());
+      syncCoord.reportSynced('orders');
+      scheduleRender();
+    }
+  });
+}
 
-    const uTables = onSnapshot(collection(db, 'tables'), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push(normalizeTable(d.id, d.data() || {})));
-      arr.sort((a, b) => Number(String(a.id).replace(/\D/g, '') || 0) - Number(String(b.id).replace(/\D/g, '') || 0));
-      state.tables = arr;
-      markSyncedNow();
-      renderWorkspace();
-    }, onSnapError('tables'));
+async function boot() {
+  applyTheme(state.theme);
+  applyLanguage(state.lang);
+  initSyncCoordinator();
+  bindShellControls();
 
-    const uMenu = onSnapshot(collection(db, 'menuItems'), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      state.menuItems = arr;
-      markSyncedNow();
-      renderWorkspace();
-    }, onSnapError('menuItems'));
+  const params = new URLSearchParams(window.location.search);
+  const autoLocal = params.get('autostart') === '1' || params.get('mode') === 'local';
 
-    const uWaiters = onSnapshot(collection(db, 'waiters'), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      state.waiters = arr;
-      renderWorkspace();
-    }, onSnapError('waiters'));
+  fb = await initFirebaseBundle({ needAuth: true });
+  const infoEl = $('authRuntimeInfo');
+  const errEl = $('authErrorBox');
 
-    const uRiders = onSnapshot(collection(db, 'riders'), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push(normalizeRider(d.id, d.data() || {})));
-      state.riders = arr;
-      renderWorkspace();
-    }, onSnapError('riders'));
-
-    const uAssign = onSnapshot(query(collection(db, 'riderAssignments'), limit(200)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push(normalizeAssignment(d.id, d.data() || {})));
-      arr.sort((a, b) => String(b.assignedAt || b.updatedAt || '').localeCompare(String(a.assignedAt || a.updatedAt || '')));
-      state.assignments = arr;
-      renderWorkspace();
-    }, onSnapError('riderAssignments'));
-
-    const uSos = onSnapshot(query(collection(db, 'riderSOS'), limit(50)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      arr.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-      state.riderSos = arr;
-      renderWorkspace();
-    }, onSnapError('riderSOS'));
-
-    const uAdmins = onSnapshot(collection(db, 'admins'), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      state.adminsList = arr;
-      renderWorkspace();
-    }, onSnapError('admins'));
-
-    const uExp = onSnapshot(query(collection(db, 'expenses'), limit(200)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      arr.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-      state.expenses = arr;
-      renderWorkspace();
-    }, onSnapError('expenses'));
-
-    const uAudit = onSnapshot(query(collection(db, 'auditEvents'), limit(150)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      arr.sort((a, b) => String(b.clientTimestamp || '').localeCompare(String(a.clientTimestamp || '')));
-      state.auditEvents = arr;
-      if (state.activeModule === 'audit') renderWorkspace();
-    }, onSnapError('auditEvents'));
-
-    const uSet = onSnapshot(doc(db, 'restaurantSettings', 'default'), (snap) => {
-      if (snap.exists()) {
-        const d = snap.data() || {};
-        // Never adopt legacy deletePinCode into runtime UI
-        const { deletePinCode: _ignored, ...safeSettings } = d;
-        state.settings = { ...state.settings, ...safeSettings };
-        updateHeaderBranding();
-        renderWorkspace();
-      }
-    }, onSnapError('restaurantSettings'));
-
-    const uUsers = onSnapshot(query(collection(db, 'users'), limit(300)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      state.usersList = arr;
-      if (state.activeModule === 'accounts') renderWorkspace();
-    }, onSnapError('users'));
-
-    const uCustomers = onSnapshot(query(collection(db, 'customers'), limit(300)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      state.customersList = arr;
-      if (state.activeModule === 'accounts') renderWorkspace();
-    }, onSnapError('customers'));
-
-    const uCustAddr = onSnapshot(query(collection(db, 'customerAddresses'), limit(300)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      state.customerAddresses = arr;
-    }, onSnapError('customerAddresses'));
-
-    const uLocSess = onSnapshot(query(collection(db, 'locationSharingSessions'), limit(150)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      state.locationSessions = arr;
-      if (state.activeModule === 'accounts' || state.activeModule === 'riders') renderWorkspace();
-    }, onSnapError('locationSharingSessions'));
-
-    const uAcctAudit = onSnapshot(query(collection(db, 'accountAuditLogs'), limit(200)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      arr.sort((a, b) => String(b.clientTimestamp || '').localeCompare(String(a.clientTimestamp || '')));
-      state.accountAuditLogs = arr;
-      if (state.activeModule === 'audit' || state.activeModule === 'accounts') renderWorkspace();
-    }, onSnapError('accountAuditLogs'));
-
-    const uStaffAct = onSnapshot(query(collection(db, 'staffActivities'), limit(200)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      arr.sort((a, b) => String(b.clientTimestamp || '').localeCompare(String(a.clientTimestamp || '')));
-      state.staffActivities = arr;
-    }, onSnapError('staffActivities'));
-
-    const uDeals = onSnapshot(query(collection(db, 'dailyDeals'), limit(100)), (snap) => {
-      const arr = [];
-      snap.forEach((d) => arr.push({ id: d.id, ...(d.data() || {}) }));
-      state.dailyDeals = arr;
-    }, onSnapError('dailyDeals'));
-
-    unsubs.push(uOrders, uTables, uMenu, uWaiters, uRiders, uAssign, uSos, uAdmins, uExp, uAudit, uSet, uUsers, uCustomers, uCustAddr, uLocSess, uAcctAudit, uStaffAct, uDeals);
-  }
-
-  // ---------------- NAVIGATION ----------------
-  function renderNavigation() {
-    const openSosCount = state.riderSos.filter((s) => s.status !== 'resolved').length;
-    const pendingCodCount = state.assignments.filter((a) => a.cashHandoverStatus === 'submitted_by_rider' || a.cashHandoverStatus === 'with_rider').length;
-    const pendingPayCount = state.orders.filter((o) => o.paymentVerificationStatus === 'pending_review' && o.paymentStatus !== 'paid').length;
-
-    $('sidebarNavList').innerHTML = NAV_MODULES.map((m) => {
-      let badge = '';
-      if (m.id === 'riders' && (openSosCount || pendingCodCount)) {
-        badge = `<span class="badge ${openSosCount ? 'danger' : 'primary'}">${openSosCount ? `${openSosCount} SOS` : pendingCodCount}</span>`;
-      } else if (m.id === 'orders' && pendingPayCount) {
-        badge = `<span class="badge danger">${pendingPayCount} Pay</span>`;
-      }
-      return `
-        <button type="button" class="nav-link ${state.activeModule === m.id ? 'active' : ''}" data-nav="${m.id}">
-          <span class="nav-link-left">
-            <svg class="ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${m.icon}</svg>
-            <span>${esc(m.label)}</span>
-          </span>
-          ${badge}
-        </button>`;
-    }).join('');
-
-    document.querySelectorAll('#bottomMobileNav .bnav-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.nav === state.activeModule);
-    });
-
-    const cur = NAV_MODULES.find((m) => m.id === state.activeModule);
-    $('pageTitle').textContent = cur ? cur.label : 'Dashboard';
-  }
-
-  // ---------------- RENDER WORKSPACE ----------------
-  function renderWorkspace() {
-    renderNavigation();
-    const root = $('workspaceContainer');
-    const mod = state.activeModule;
-    const allCategories = [...new Set([...DEFAULT_CATEGORIES, ...state.customCategories, ...state.menuItems.map((m) => m.categoryName).filter(Boolean)])];
-
-    if (!state.dataLoaded && state.user) {
-      root.innerHTML = `<div class="card-3d empty-state">Loading live restaurant data from Firestore...</div>`;
-      return;
+  if (fb.available && fb.runtime) {
+    if (fb.runtime.source === 'applet_config') {
+      infoEl.textContent = `Firebase ready: ${fb.runtime.config.projectId} (Live Firestore Sync)`;
+    } else if (fb.runtime.useEmulator) {
+      infoEl.textContent = `Firebase Emulator mode: ${fb.runtime.config.projectId}`;
+    } else {
+      infoEl.textContent = `New "Dera Restaurant" Firebase project not yet provisioned — Local Operational Terminal is ready now, or sign in with your authorized Admin Google account.`;
     }
 
-    // 1. OVERVIEW DASHBOARD
-    if (mod === 'overview') {
-      const rec = reconcileFinancialReport({
-        orders: state.orders.filter((o) => isWithinFilter(o.createdAt, 'today')),
-        expenses: state.expenses.filter((e) => isWithinFilter(e.createdAt, 'today')),
-        assignments: state.assignments,
-        openingCashPkr: state.openingCashDrawer
-      });
-      const dept = computeDepartmentBreakdown();
-      const onlineRiders = state.riders.filter((r) => r.isOnline && r.approvalStatus === 'approved').length;
-      const busyTables = state.tables.filter((t) => t.status === 'occupied').length;
-      const openSos = state.riderSos.filter((s) => s.status !== 'resolved');
-      const pendingProofs = state.orders.filter((o) => o.paymentVerificationStatus === 'pending_review' && o.paymentStatus !== 'paid');
-
-      root.innerHTML = `
-        ${openSos.length ? `
-          <article class="card-3d" style="border:1.5px solid #ef4444;background:rgba(239,68,68,0.1);">
-            <div class="card-head">
-              <strong style="color:#ef4444;">ACTIVE RIDER SOS ALERTS (${openSos.length})</strong>
-              <button type="button" class="btn-3d btn-danger-3d sm" data-nav="riders">Open Riders</button>
-            </div>
-            <p class="card-meta">${esc(openSos[0].riderName || 'Rider')}: ${esc(openSos[0].reason || 'Emergency')} ${openSos[0].note ? '— ' + esc(openSos[0].note) : ''}</p>
-          </article>` : ''}
-
-        <section class="kpi-grid">
-          <button type="button" class="kpi-card-3d" data-nav="orders"><span class="kpi-lbl">Today Orders</span><strong>${rec.totalOrders}</strong><span class="kpi-sub">${pendingProofs.length} payment proofs pending</span></button>
-          <button type="button" class="kpi-card-3d success" data-nav="zreport"><span class="kpi-lbl">Today Paid Sales</span><strong>${fmtPkr(rec.paidTotalPkr)}</strong><span class="kpi-sub">Unpaid: ${fmtPkr(rec.unpaidBalancePkr)}</span></button>
-          <button type="button" class="kpi-card-3d" data-nav="riders"><span class="kpi-lbl">Online Riders</span><strong>${onlineRiders} / ${state.riders.length}</strong><span class="kpi-sub">COD with riders: ${fmtPkr(rec.codWithRiderPkr + rec.codSubmittedPkr)}</span></button>
-          <button type="button" class="kpi-card-3d" data-nav="tables"><span class="kpi-lbl">Tables Occupied</span><strong>${busyTables} / ${state.tables.length}</strong><span class="kpi-sub">Dynamic Admin config</span></button>
-        </section>
-
-        <article class="card-3d border-primary">
-          <div class="card-head">
-            <h3 class="card-title">Food For Section — Department Sales</h3>
-            <button type="button" class="btn-3d btn-primary-3d sm" data-nav="sections">Full History</button>
-          </div>
-          <div class="section-tabs-4">
-            ${FOOD_SECTIONS.map((sec) => `
-              <button type="button" class="sec-tab-3d" data-open-dept="${sec.id}">
-                <span>${esc(sec.label)}</span>
-                <strong>${dept[sec.id].qty} • ${fmtPkr(dept[sec.id].sales)}</strong>
-              </button>`).join('')}
-          </div>
-        </article>
-
-        <h3 class="card-title">Recent Live Orders</h3>
-        <div class="grid-2">
-          ${state.orders.slice(0, 8).map((o) => `
-            <article class="card-3d">
-              <div class="card-head">
-                <strong>#${esc(o.orderNumber)} • ${esc(orderTypeDisplayLabel(o.orderType))}</strong>
-                <span class="badge ${o.status === 'cancelled' ? 'danger' : o.status === 'completed' ? 'success' : 'primary'}">${esc(o.status.toUpperCase())}</span>
-              </div>
-              <p class="card-meta">${esc(o.customerName || o.tableLabel || 'Walk-in')} • <strong>${fmtPkr(o.totalPkr)}</strong> (${esc(o.paymentMethod)} • ${esc(o.paymentStatus.toUpperCase())})</p>
-              <div class="action-bar-2" style="margin-bottom:0;">
-                <button type="button" class="btn-3d btn-primary-3d sm" data-rawbt-print="${esc(o.id)}">Print RawBT</button>
-                <button type="button" class="btn-3d btn-neutral-3d sm" data-inspect-order="${esc(o.id)}">Details</button>
-              </div>
-            </article>`).join('') || '<div class="card-3d empty-state">No live orders yet.</div>'}
-        </div>
-      `;
-    }
-
-    // 2. FOOD FOR SECTION
-    else if (mod === 'sections') {
-      const deptData = computeDepartmentBreakdown();
-      const activeId = state.activeFoodSection;
-      const activeMeta = FOOD_SECTIONS.find((s) => s.id === activeId) || FOOD_SECTIONS[0];
-      const bucket = deptData[activeId];
-      const itemBreakdown = Object.entries(bucket.items).sort((a, b) => b[1].qty - a[1].qty);
-
-      root.innerHTML = `
-        <div class="card-head">
-          <h3 class="card-title">Food For Section</h3>
-          <select id="selSectionRange" class="select-3d" style="max-width:160px;">
-            <option value="today" ${state.sectionDateFilter === 'today' ? 'selected' : ''}>Today</option>
-            <option value="7d" ${state.sectionDateFilter === '7d' ? 'selected' : ''}>Last 7 Days</option>
-            <option value="month" ${state.sectionDateFilter === 'month' ? 'selected' : ''}>This Month</option>
-            <option value="all" ${state.sectionDateFilter === 'all' ? 'selected' : ''}>All Time</option>
-          </select>
-        </div>
-
-        <div class="section-tabs-4">
-          ${FOOD_SECTIONS.map((sec) => `
-            <button type="button" class="sec-tab-3d ${activeId === sec.id ? 'active' : ''}" data-select-dept="${sec.id}">
-              <span>${esc(sec.label)}</span>
-              <strong>${deptData[sec.id].qty} Sold</strong>
-              <span>${fmtPkr(deptData[sec.id].sales)}</span>
-            </button>`).join('')}
-        </div>
-
-        <article class="card-3d border-primary">
-          <div class="card-head">
-            <div>
-              <h3 class="card-title">${esc(activeMeta.label)} — Sales Summary</h3>
-              <p class="muted-sm">${esc(activeMeta.desc)}</p>
-            </div>
-            <div style="text-align:right;">
-              <strong style="font-size:18px;">${fmtPkr(bucket.sales)}</strong>
-              <div class="muted-sm">Sold: ${bucket.qty}</div>
-            </div>
-          </div>
-
-          <div class="table-wrap" style="margin-top:8px;">
-            <table class="data-table">
-              <thead><tr><th>Item Name</th><th>Qty Sold</th><th>Sales</th></tr></thead>
-              <tbody>
-                ${itemBreakdown.length ? itemBreakdown.map(([name, info]) => `
-                  <tr><td><strong>${esc(name)}</strong></td><td><strong>${info.qty}</strong></td><td>${fmtPkr(info.sales)}</td></tr>
-                `).join('') : `<tr><td colspan="3" class="empty-state">No sales recorded in this section yet.</td></tr>`}
-              </tbody>
-            </table>
-          </div>
-        </article>
-
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:8px;">${esc(activeMeta.label)} — Order History (${bucket.history.length})</h3>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead><tr><th>Order #</th><th>Item</th><th>Qty</th><th>Table / Customer</th><th>Amount</th><th>Time</th></tr></thead>
-              <tbody>
-                ${bucket.history.length ? bucket.history.map((h) => `
-                  <tr>
-                    <td><strong>#${esc(h.orderNumber)}</strong></td>
-                    <td>${esc(h.itemName)}</td>
-                    <td><strong>${h.qty}x</strong></td>
-                    <td>${esc(h.target)}</td>
-                    <td>${fmtPkr(h.total)}</td>
-                    <td>${esc(h.time)}</td>
-                  </tr>`).join('') : `<tr><td colspan="6" class="empty-state">No order history found.</td></tr>`}
-              </tbody>
-            </table>
-          </div>
-        </article>
-      `;
-    }
-
-    // 3. LIVE ORDERS (FULL MANAGEMENT + PAYMENT PROOF REVIEW + VOID/REFUND)
-    else if (mod === 'orders') {
-      const q = state.orderSearch.trim().toLowerCase();
-      const filtered = state.orders.filter((o) => {
-        if (state.orderStatusFilter !== 'all' && o.status !== state.orderStatusFilter) return false;
-        if (!q) return true;
-        return (
-          o.orderNumber.toLowerCase().includes(q) ||
-          o.customerName.toLowerCase().includes(q) ||
-          o.customerPhone.toLowerCase().includes(q) ||
-          o.tableLabel.toLowerCase().includes(q)
-        );
-      });
-
-      root.innerHTML = `
-        <div class="card-head" style="flex-wrap:wrap;gap:8px;">
-          <div style="display:flex;gap:8px;flex:1;min-width:220px;">
-            <input type="search" id="inpOrderSearch" class="input-3d" placeholder="Search order #, customer, phone, table..." value="${esc(state.orderSearch)}" />
-            <select id="selOrderStatus" class="select-3d" style="max-width:155px;">
-              <option value="all" ${state.orderStatusFilter === 'all' ? 'selected' : ''}>All Statuses</option>
-              ${['new', 'preparing', 'ready', 'dispatched', 'delivered', 'completed', 'cancelled'].map((st) => `
-                <option value="${st}" ${state.orderStatusFilter === st ? 'selected' : ''}>${st.toUpperCase()}</option>`).join('')}
-            </select>
-          </div>
-          <button type="button" id="btnExportPdfTop" class="btn-3d btn-primary-3d sm">Export PDF</button>
-        </div>
-
-        <div class="grid-2">
-          ${filtered.map((o) => {
-            const needsPayReview = o.paymentVerificationStatus === 'pending_review' && o.paymentStatus !== 'paid' && o.status !== 'cancelled';
-            return `
-            <article class="card-3d ${needsPayReview ? 'border-primary' : ''}">
-              <div class="card-head">
-                <strong>#${esc(o.orderNumber)} • ${esc(orderTypeDisplayLabel(o.orderType))} (${esc(o.channel)})</strong>
-                <span class="badge ${o.status === 'cancelled' ? 'danger' : o.status === 'completed' ? 'success' : 'primary'}">${esc(o.status.toUpperCase())}</span>
-              </div>
-              <p class="card-meta">
-                ${esc(o.customerName || o.tableLabel || 'Walk-in')} ${o.customerPhone ? '• ' + esc(o.customerPhone) : ''}<br/>
-                <strong>Total: ${fmtPkr(o.totalPkr)}</strong> • Paid: ${fmtPkr(o.paidPkr)} • Balance: ${fmtPkr(o.balancePkr)}<br/>
-                Pay: <strong>${esc(o.paymentMethod)} (${esc(o.paymentStatus.toUpperCase())})</strong> ${o.transactionId ? `• TID: <code>${esc(o.transactionId)}</code>` : ''}
-              </p>
-
-              ${needsPayReview ? `
-                <div style="padding:8px;border-radius:10px;background:rgba(249,115,22,0.12);margin-bottom:8px;">
-                  <strong style="font-size:12px;">Online Payment Proof Pending Review</strong>
-                  ${o.paymentProofDataUrl ? `<div style="margin-top:6px;"><img src="${esc(o.paymentProofDataUrl)}" alt="Payment Proof" style="max-height:110px;border-radius:8px;" /></div>` : ''}
-                  <div class="action-bar-2" style="margin:6px 0 0;">
-                    <button type="button" class="btn-3d btn-success-3d sm" data-verify-pay="${esc(o.id)}">Approve Paid</button>
-                    <button type="button" class="btn-3d btn-danger-3d sm" data-reject-pay="${esc(o.id)}">Reject Proof</button>
-                  </div>
-                </div>` : ''}
-
-              <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                ${o.status === 'new' ? `<button type="button" class="btn-3d btn-warning-3d sm" data-ord-status="${esc(o.id)}" data-next-st="preparing">Accept</button>` : ''}
-                ${o.status === 'preparing' ? `<button type="button" class="btn-3d btn-success-3d sm" data-ord-status="${esc(o.id)}" data-next-st="ready">Ready</button>` : ''}
-                ${(o.status === 'ready' || o.status === 'delivered') ? `<button type="button" class="btn-3d btn-success-3d sm" data-ord-status="${esc(o.id)}" data-next-st="completed">Complete</button>` : ''}
-                <button type="button" class="btn-3d btn-primary-3d sm" data-rawbt-print="${esc(o.id)}">Print</button>
-                <button type="button" class="btn-3d btn-neutral-3d sm" data-inspect-order="${esc(o.id)}">Details</button>
-                ${o.status !== 'cancelled' && o.status !== 'completed' ? `<button type="button" class="btn-3d btn-danger-3d sm" data-void-order="${esc(o.id)}">Cancel/Void</button>` : ''}
-                ${o.paymentStatus === 'paid' && o.status !== 'cancelled' ? `<button type="button" class="btn-3d btn-danger-3d sm" data-refund-order="${esc(o.id)}">Refund</button>` : ''}
-              </div>
-            </article>`;
-          }).join('') || '<div class="card-3d empty-state">No matching orders found.</div>'}
-        </div>
-      `;
-    }
-
-    // 4. KITCHEN KDS BOARD
-    else if (mod === 'kitchen') {
-      const kdsNew = state.orders.filter((o) => o.status === 'new');
-      const kdsPrep = state.orders.filter((o) => o.status === 'preparing');
-      const kdsReady = state.orders.filter((o) => o.status === 'ready');
-
-      const renderCol = (title, list, nextSt, nextLabel, badgeCls) => `
-        <article class="card-3d">
-          <div class="card-head">
-            <h3 class="card-title">${esc(title)}</h3>
-            <span class="badge ${badgeCls}">${list.length}</span>
-          </div>
-          ${list.map((o) => `
-            <div style="padding:10px;border-radius:12px;background:var(--bg-elevated);margin-bottom:8px;">
-              <div class="card-head">
-                <strong>#${esc(o.orderNumber)} • ${esc(o.tableLabel || orderTypeDisplayLabel(o.orderType))}</strong>
-                <span class="muted-sm">${esc(o.timeStr)}</span>
-              </div>
-              <ul style="margin:6px 0 8px 16px;padding:0;font-size:13px;">
-                ${o.items.map((it) => `<li><strong>${it.quantity}×</strong> ${esc(it.name)}${it.variantName ? ' (' + esc(it.variantName) + ')' : ''}${it.notes ? ` — <em>${esc(it.notes)}</em>` : ''}</li>`).join('')}
-              </ul>
-              ${o.note ? `<p class="muted-sm" style="color:#f59e0b;margin-bottom:6px;">Note: ${esc(o.note)}</p>` : ''}
-              <div class="action-bar-2" style="margin-bottom:0;">
-                <button type="button" class="btn-3d btn-neutral-3d sm" data-rawbt-kitchen="${esc(o.id)}">Kitchen Slip</button>
-                ${nextSt ? `<button type="button" class="btn-3d btn-success-3d sm" data-ord-status="${esc(o.id)}" data-next-st="${nextSt}">${esc(nextLabel)}</button>` : ''}
-              </div>
-            </div>`).join('') || '<p class="muted-sm">No tickets in this stage.</p>'}
-        </article>`;
-
-      root.innerHTML = `
-        <div class="grid-3">
-          ${renderCol('New Tickets', kdsNew, 'preparing', 'Start Cooking', 'danger')}
-          ${renderCol('Preparing', kdsPrep, 'ready', 'Mark Ready', 'primary')}
-          ${renderCol('Ready for Pickup / Serve', kdsReady, 'completed', 'Complete', 'success')}
-        </div>`;
-    }
-
-    // 5. RIDERS, LIVE GPS, SOS & COD HANDOVER VERIFICATION
-    else if (mod === 'riders') {
-      const openSos = state.riderSos.filter((s) => s.status !== 'resolved');
-      const codPending = state.assignments.filter((a) => ['with_rider', 'submitted_by_rider'].includes(a.cashHandoverStatus));
-
-      root.innerHTML = `
-        ${openSos.length ? `
-          <article class="card-3d" style="border:1.5px solid #ef4444;">
-            <h3 class="card-title" style="color:#ef4444;margin-bottom:8px;">Open Rider Emergency SOS (${openSos.length})</h3>
-            ${openSos.map((s) => `
-              <div class="order-row-item">
-                <div>
-                  <strong>${esc(s.riderName || 'Rider')} (${esc(s.riderPhone || '')})</strong> — <span class="badge danger">${esc(s.reason || 'SOS')}</span>
-                  <div class="muted-sm">${esc(s.note || '')} ${s.lat && s.lng ? `• <a href="https://maps.google.com/?q=${s.lat},${s.lng}" target="_blank" rel="noopener">Open GPS Map</a>` : ''}</div>
-                </div>
-                <button type="button" class="btn-3d btn-success-3d sm" data-resolve-sos="${esc(s.id)}">Resolve</button>
-              </div>`).join('')}
-          </article>` : ''}
-
-        <article class="card-3d border-primary">
-          <h3 class="card-title" style="margin-bottom:8px;">COD Cash Handover Verification (${codPending.length})</h3>
-          ${codPending.length ? codPending.map((a) => `
-            <div style="padding:10px;border-radius:12px;background:var(--bg-elevated);margin-bottom:8px;">
-              <div class="card-head">
-                <strong>Order #${esc(a.orderNumber)} • ${esc(a.riderName || 'Rider')}</strong>
-                <span class="badge ${a.cashHandoverStatus === 'submitted_by_rider' ? 'success' : 'primary'}">${esc(a.cashHandoverStatus.toUpperCase())}</span>
-              </div>
-              <p class="card-meta">Due: <strong>${fmtPkr(a.cashDuePkr)}</strong> • Rider Collected: <strong>${fmtPkr(a.cashCollectedPkr || a.cashDuePkr)}</strong></p>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-                <input type="number" class="input-3d" style="max-width:140px;" id="codRecv_${esc(a.id)}" value="${a.cashCollectedPkr || a.cashDuePkr}" min="0" />
-                <button type="button" class="btn-3d btn-success-3d sm" data-verify-cod="${esc(a.id)}">Verify Cash Received</button>
-              </div>
-            </div>`).join('') : '<p class="muted-sm">No pending COD handovers from riders.</p>'}
-        </article>
-
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:8px;">Riders Fleet &amp; Live GPS (${state.riders.length})</h3>
-          <div class="grid-2">
-            ${state.riders.map((r) => `
-              <div class="order-row-item" style="flex-direction:column;align-items:stretch;gap:6px;">
-                <div style="display:flex;justify-content:space-between;align-items:center;">
-                  <strong>${esc(r.name)} (${esc(r.phone || 'No phone')})</strong>
-                  <span class="badge ${r.isOnline ? 'success' : 'danger'}">${r.isOnline ? 'ONLINE' : 'OFFLINE'}</span>
-                </div>
-                <div class="muted-sm">
-                  Approval: <strong>${esc(r.approvalStatus.toUpperCase())}</strong> • Bike: ${esc(r.bike || 'N/A')}
-                  ${r.lastSeenAt ? `• Seen ${esc(formatAgeShort(Date.now() - new Date(r.lastSeenAt).getTime()))}` : ''}
-                </div>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  ${r.lastLat !== null && r.lastLng !== null ? `<a href="https://maps.google.com/?q=${r.lastLat},${r.lastLng}" target="_blank" rel="noopener" class="btn-3d btn-primary-3d sm">View GPS</a>` : '<span class="muted-sm">No GPS fix yet</span>'}
-                  <button type="button" class="btn-3d ${r.approvalStatus === 'approved' ? 'btn-warning-3d' : 'btn-success-3d'} sm" data-rbac-toggle="${esc(r.id)}" data-rbac-col="riders" data-rbac-cur="${esc(r.approvalStatus)}">${r.approvalStatus === 'approved' ? 'Suspend' : 'Approve'}</button>
-                </div>
-              </div>`).join('') || '<p class="muted-sm">No riders registered yet.</p>'}
-          </div>
-        </article>
-      `;
-    }
-
-    // 6. PARCHI LAYOUT & RAWBT
-    else if (mod === 'parchi') {
-      const p = state.parchi;
-      const f = p.features;
-      const previewText = renderReceiptPreviewText(getSampleOrder(), state.previewSlipType);
-
-      const featureList = [
-        ['printKitchenFirst', 'Print Kitchen Parchi First'],
-        ['showHeader', 'Restaurant Name & Header'],
-        ['showAddress', 'Restaurant Address'],
-        ['showPhone', 'Restaurant Phone Number'],
-        ['showOrderNumber', 'Order Number'],
-        ['showOrderType', 'Order Type (Dine/Delivery)'],
-        ['showSource', 'Source (Web / POS / WA)'],
-        ['showDateTime', 'Exact Date & Time'],
-        ['showTableGuests', 'Table # & Guest Count'],
-        ['showCustomerName', 'Customer Name'],
-        ['showCustomerPhone', 'Customer Phone'],
-        ['showDeliveryAddress', 'Delivery Address & Note'],
-        ['showDishNotes', 'Dish Cooking Notes'],
-        ['showModifiers', 'Dish Modifiers / Add-ons'],
-        ['showCustomerPrices', 'Prices on Customer Parchi'],
-        ['showKitchenPrices', 'Prices on Kitchen Parchi'],
-        ['showBreakdown', 'Delivery/Discount Breakdown'],
-        ['showPayment', 'Payment Method & Status'],
-        ['showRider', 'Assigned Rider Name/Phone'],
-        ['showTopBanner', 'Top Banner Line'],
-        ['showPreItemsNote', 'Pre-Items Note'],
-        ['showPostTotalNote', 'Post-Total Note'],
-        ['showUrduGreeting', 'Urdu Greeting Line'],
-        ['showFooter', 'Bottom Footer Message']
-      ];
-
-      root.innerHTML = `
-        <div class="action-bar-2">
-          <button type="button" id="btnResetParchi" class="btn-3d btn-neutral-3d">Reset Default</button>
-          <button type="button" id="btnSaveParchi" class="btn-3d btn-primary-3d">Save Parchi Layout</button>
-        </div>
-
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:10px;">1. Custom Headings, Phone &amp; Notes</h3>
-          <div class="form-grid cols-2">
-            <div><label class="field-lbl">Header Title (Top)</label><input type="text" id="pHeaderTitle" class="input-3d" value="${esc(p.headerTitle)}" /></div>
-            <div><label class="field-lbl">Header Subtitle</label><input type="text" id="pHeaderSub" class="input-3d" value="${esc(p.headerSubtitle)}" /></div>
-            <div><label class="field-lbl">Parchi Phone Override</label><input type="text" id="pPhoneOver" class="input-3d" value="${esc(p.phoneOverride)}" placeholder="Uses Restaurant Phone" /></div>
-            <div><label class="field-lbl">Kitchen Parchi Heading</label><input type="text" id="pKitchenHead" class="input-3d" value="${esc(p.kitchenHeading)}" /></div>
-            <div><label class="field-lbl">Top Banner Line</label><input type="text" id="pTopBanner" class="input-3d" value="${esc(p.topBanner)}" /></div>
-            <div><label class="field-lbl">Pre-Items Note</label><input type="text" id="pPreNote" class="input-3d" value="${esc(p.preItemsNote)}" /></div>
-            <div><label class="field-lbl">Post-Total Note</label><input type="text" id="pPostNote" class="input-3d" value="${esc(p.postTotalNote)}" /></div>
-            <div><label class="field-lbl">Urdu Greeting Line</label><input type="text" id="pUrduGreet" class="input-3d" dir="rtl" value="${esc(p.urduGreeting)}" /></div>
-          </div>
-        </article>
-
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:10px;">2. Features to Show / Hide on Parchi</h3>
-          <div class="grid-2">
-            ${featureList.map(([key, label]) => `
-              <label class="toggle-row">
-                <span>${esc(label)}</span>
-                <input type="checkbox" data-pfeat="${key}" ${f[key] ? 'checked' : ''} />
-              </label>`).join('')}
-          </div>
-        </article>
-
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:10px;">3. Section Placement Order</h3>
-          ${p.sectionOrder.map((sec, idx) => `
-            <div class="order-row-item">
-              <span>${idx + 1}. ${esc(sec.label.replace(/^\d+\.\s*/, ''))}</span>
-              <div style="display:flex;gap:6px;">
-                <button type="button" class="btn-3d btn-neutral-3d sm" data-sec-move="-1" data-sec-idx="${idx}" ${idx === 0 ? 'disabled' : ''}>↑</button>
-                <button type="button" class="btn-3d btn-neutral-3d sm" data-sec-move="1" data-sec-idx="${idx}" ${idx === p.sectionOrder.length - 1 ? 'disabled' : ''}>↓</button>
-              </div>
-            </div>`).join('')}
-        </article>
-
-        <article class="card-3d border-primary">
-          <div class="card-head">
-            <div style="display:flex;gap:8px;">
-              <button type="button" class="btn-3d ${state.previewSlipType === 'customer' ? 'btn-primary-3d' : 'btn-neutral-3d'} sm" data-prev-slip="customer">Customer Parchi</button>
-              <button type="button" class="btn-3d ${state.previewSlipType === 'kitchen' ? 'btn-primary-3d' : 'btn-neutral-3d'} sm" data-prev-slip="kitchen">Kitchen Parchi</button>
-            </div>
-            <button type="button" id="btnParchiTestPrint" class="btn-3d btn-success-3d sm">Test Print</button>
-          </div>
-          <div class="receipt-preview-paper">${esc(previewText)}</div>
-        </article>
-      `;
-    }
-
-    // 7. SETTINGS (NO HARDCODED DELETE PIN, NO BROWSER GEMINI KEY)
-    else if (mod === 'settings') {
-      const s = state.settings;
-      root.innerHTML = `
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:10px;">Restaurant Profile, Timings, Delivery &amp; Printer</h3>
-          <div class="form-grid cols-2">
-            <div><label class="field-lbl">Restaurant Name</label><input type="text" id="setRestName" class="input-3d" value="${esc(s.name)}" /></div>
-            <div><label class="field-lbl">Urdu Brand Name</label><input type="text" id="setUrduName" class="input-3d" dir="rtl" value="${esc(s.urduName)}" /></div>
-            <div><label class="field-lbl">Official Restaurant WhatsApp</label><input type="tel" id="setWhatsapp" class="input-3d" value="${esc(s.officialWhatsApp)}" /></div>
-            <div><label class="field-lbl">Restaurant Phone Number</label><input type="tel" id="setPhone" class="input-3d" value="${esc(s.phone)}" /></div>
-            <div><label class="field-lbl">Address</label><input type="text" id="setAddress" class="input-3d" value="${esc(s.address)}" /></div>
-            <div><label class="field-lbl">Opening Hours (Customer Site)</label><input type="text" id="setOpenHours" class="input-3d" value="${esc(s.openingHours)}" /></div>
-            <div><label class="field-lbl">Opening Time</label><input type="time" id="setOpenTime" class="input-3d" value="${esc(s.openingTime)}" /></div>
-            <div><label class="field-lbl">Closing Time</label><input type="time" id="setCloseTime" class="input-3d" value="${esc(s.closingTime)}" /></div>
-            <div><label class="field-lbl">Default Delivery Fee (PKR)</label><input type="number" id="setDelivFee" class="input-3d" value="${esc(s.defaultDeliveryFeePkr)}" min="0" /></div>
-            <div><label class="field-lbl">Tax %</label><input type="number" id="setTaxPct" class="input-3d" value="${esc(s.taxPercent)}" min="0" max="50" /></div>
-            <div>
-              <label class="field-lbl">Thermal Paper Width</label>
-              <select id="setPaperWidth" class="select-3d">
-                <option value="58" ${s.paperWidthPreset === '58' ? 'selected' : ''}>Standard Small Slip (58mm)</option>
-                <option value="80" ${s.paperWidthPreset === '80' ? 'selected' : ''}>Standard Wide Slip (80mm)</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-lbl">Print Engine</label>
-              <select id="setPrinterEngine" class="select-3d">
-                <option value="rawbt_image" ${s.printerEngine === 'rawbt_image' ? 'selected' : ''}>RawBT Crisp Graphic Slip (Urdu + English)</option>
-                <option value="rawbt_text" ${s.printerEngine === 'rawbt_text' ? 'selected' : ''}>RawBT Fast ASCII Text</option>
-                <option value="browser_print" ${s.printerEngine === 'browser_print' ? 'selected' : ''}>System Browser Print</option>
-              </select>
-            </div>
-            <div><label class="field-lbl">EasyPaisa Number</label><input type="tel" id="setEasyNum" class="input-3d" value="${esc(s.easypaisaNumber)}" /></div>
-            <div><label class="field-lbl">EasyPaisa Account Title</label><input type="text" id="setEasyTitle" class="input-3d" value="${esc(s.easypaisaTitle)}" /></div>
-            <div><label class="field-lbl">JazzCash Number</label><input type="tel" id="setJazzNum" class="input-3d" value="${esc(s.jazzcashNumber)}" /></div>
-            <div><label class="field-lbl">JazzCash Account Title</label><input type="text" id="setJazzTitle" class="input-3d" value="${esc(s.jazzcashTitle)}" /></div>
-            <div><label class="field-lbl">Daily Closing Time</label><input type="time" id="setDailyClose" class="input-3d" value="${esc(s.dailyClosingTime)}" /></div>
-          </div>
-
-          <div style="margin-top:10px;">
-            <label class="toggle-row">
-              <span>Auto-Print Incoming Web Orders via RawBT</span>
-              <input type="checkbox" id="chkAutoPrintWeb" ${s.autoPrintWebOrders ? 'checked' : ''} />
-            </label>
-          </div>
-
-          <button type="button" id="btnSaveAllSettings" class="btn-3d btn-primary-3d full-w" style="margin-top:10px;">Save All Settings (Audit Logged)</button>
-        </article>
-
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:6px;">Protected AI Backend Configuration</h3>
-          <p class="muted-sm" style="margin-bottom:10px;">Security Policy: Gemini API keys are NEVER stored in browser code or localStorage. Configure your deployed Cloud Function endpoint (backed by Firebase Secret Manager) below.</p>
-          <div class="form-grid cols-2">
-            <div><label class="field-lbl">AI Cloud Function URL</label><input type="url" id="setAiEndpoint" class="input-3d" value="${esc(s.aiBackendEndpoint)}" placeholder="https://us-central1-...cloudfunctions.net/aiOperationsManager" /></div>
-            <div>
-              <label class="field-lbl">AI Model</label>
-              <select id="setGeminiModel" class="select-3d">
-                <option value="gemini-2.5-flash" ${s.aiModel === 'gemini-2.5-flash' ? 'selected' : ''}>gemini-2.5-flash</option>
-                <option value="gemini-2.5-pro" ${s.aiModel === 'gemini-2.5-pro' ? 'selected' : ''}>gemini-2.5-pro</option>
-              </select>
-            </div>
-          </div>
-          <button type="button" id="btnSaveGeminiConfig" class="btn-3d btn-primary-3d" style="margin-top:10px;">Save AI Backend Config</button>
-        </article>
-      `;
-    }
-
-    // 8. STAFF & ACCESS (RBAC WITH GRANULAR PERMISSIONS)
-    else if (mod === 'permissions') {
-      const allRbac = [
-        ...state.adminsList.map((a) => ({ uid: a.id, email: a.email || '', name: a.name || 'Admin', role: a.role || 'Owner', col: 'admins', status: a.active ? 'approved' : 'suspended', permissions: {} })),
-        ...state.waiters.map((w) => ({ uid: w.id, email: w.email || '', name: w.name || 'Staff', role: w.role || 'waiter', col: 'waiters', status: w.approvalStatus || w.status || 'pending', permissions: w.permissions || {} })),
-        ...state.riders.map((r) => ({ uid: r.id, email: r.email || '', name: r.name || 'Rider', role: 'rider', col: 'riders', status: r.approvalStatus || 'pending', permissions: {} }))
-      ];
-      root.innerHTML = `
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:10px;">Grant New App Access</h3>
-          <div class="form-grid cols-2" style="margin-bottom:10px;">
-            <input type="text" id="rbacUid" class="input-3d" placeholder="Firebase Auth UID *" />
-            <input type="email" id="rbacEmail" class="input-3d" placeholder="Google Email" />
-            <input type="text" id="rbacName" class="input-3d" placeholder="Display Name *" />
-            <select id="rbacRole" class="select-3d">
-              <option value="counter">Counter / Cashier</option>
-              <option value="waiter">Waiter</option>
-              <option value="rider">Rider</option>
-              <option value="admin">Admin Manager</option>
-            </select>
-          </div>
-          <div class="grid-2" style="margin-bottom:10px;">
-            <label class="toggle-row"><span>Allow Waiter Table Settlement</span><input type="checkbox" id="rbacCanSettle" /></label>
-            <label class="toggle-row"><span>Allow Waiter Table Release</span><input type="checkbox" id="rbacCanRelease" /></label>
-          </div>
-          <button type="button" id="btnAddRbacAccount" class="btn-3d btn-success-3d full-w">Grant / Update Account Access</button>
-        </article>
-
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:10px;">Registered Staff &amp; Rider Accounts (${allRbac.length})</h3>
-          ${allRbac.map((u) => `
-            <div class="order-row-item" style="flex-wrap:wrap;gap:8px;">
-              <div>
-                <strong>${esc(u.name)}</strong> • <span class="badge primary">${esc(u.role)}</span>
-                <div class="muted-sm">${esc(u.email)} (${esc(u.status)}) ${u.col === 'waiters' && u.role === 'waiter' ? `• Settle: ${u.permissions.canSettleTable ? 'Yes' : 'No'} • Release: ${u.permissions.canReleaseTable ? 'Yes' : 'No'}` : ''}</div>
-              </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                ${u.col === 'waiters' && u.role === 'waiter' ? `<button type="button" class="btn-3d btn-neutral-3d sm" data-toggle-wperm="${esc(u.uid)}" data-cur-settle="${u.permissions.canSettleTable ? '1' : '0'}">${u.permissions.canSettleTable ? 'Revoke Settle' : 'Allow Settle'}</button>` : ''}
-                <button type="button" class="btn-3d ${u.status === 'approved' ? 'btn-warning-3d' : 'btn-success-3d'} sm" data-rbac-toggle="${esc(u.uid)}" data-rbac-col="${u.col}" data-rbac-cur="${esc(u.status)}">
-                  ${u.status === 'approved' ? 'Suspend' : 'Approve'}
-                </button>
-                <button type="button" class="btn-3d btn-danger-3d sm" data-rbac-del="${esc(u.uid)}" data-rbac-col="${u.col}">Remove</button>
-              </div>
-            </div>`).join('') || '<div class="empty-state">No staff or rider accounts found.</div>'}
-        </article>
-      `;
-    }
-
-    // 9. MENU, DEALS, CATEGORIES & VARIANTS
-    else if (mod === 'menu') {
-      const q = state.menuSearch.toLowerCase();
-      const items = state.menuItems.filter((it) => {
-        const okCat = state.menuCatFilter === 'All' || it.categoryName === state.menuCatFilter;
-        return okCat && (!q || String(it.name).toLowerCase().includes(q));
-      });
-      const editingItem = state.editingMenuId ? state.menuItems.find((x) => x.id === state.editingMenuId) : null;
-
-      root.innerHTML = `
-        <article class="card-3d border-primary">
-          <div class="card-head">
-            <h3 class="card-title">${editingItem ? `Edit Item: ${esc(editingItem.name)}` : 'Add Menu Item, Deal or Category'}</h3>
-            ${editingItem ? `<button type="button" id="btnCancelEditMenu" class="btn-3d btn-neutral-3d sm">Cancel</button>` : ''}
-          </div>
-
-          <div style="display:flex;gap:8px;margin-bottom:10px;">
-            <input type="text" id="inpNewCategory" class="input-3d" placeholder="New Category Name..." />
-            <button type="button" id="btnAddNewCategory" class="btn-3d btn-neutral-3d sm" style="flex-shrink:0;">+ Category</button>
-          </div>
-
-          <div class="form-grid cols-2">
-            <div>
-              <label class="field-lbl">Category ("Deals" for Deals)</label>
-              <select id="newMenuCat" class="select-3d">
-                ${allCategories.map((c) => `<option value="${esc(c)}" ${(editingItem?.categoryName || '') === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
-              </select>
-            </div>
-            <div>
-              <label class="field-lbl">Food Section</label>
-              <select id="newMenuDept" class="select-3d">
-                <option value="auto">Auto-Detect</option>
-                <option value="tandoor" ${editingItem?.department === 'tandoor' ? 'selected' : ''}>Tandoor</option>
-                <option value="bbq" ${editingItem?.department === 'bbq' ? 'selected' : ''}>Bar B Q</option>
-                <option value="fast_food" ${editingItem?.department === 'fast_food' ? 'selected' : ''}>Fast Food</option>
-                <option value="pakistani" ${editingItem?.department === 'pakistani' ? 'selected' : ''}>Pakistani Food</option>
-              </select>
-            </div>
-            <div><label class="field-lbl">Item / Deal Name *</label><input type="text" id="newMenuName" class="input-3d" value="${esc(editingItem?.name || '')}" /></div>
-            <div><label class="field-lbl">Base / Full Price (PKR) *</label><input type="number" id="newMenuPrice" class="input-3d" value="${esc(editingItem?.pricePkr || '')}" min="1" /></div>
-            <div><label class="field-lbl">Description</label><input type="text" id="newMenuDesc" class="input-3d" value="${esc(editingItem?.description || '')}" /></div>
-            <div><label class="field-lbl">Product Image</label><input type="file" id="newMenuImgFile" class="input-3d" accept="image/*" /></div>
-          </div>
-
-          <div style="margin-top:10px;padding:10px;border-radius:12px;background:var(--bg-elevated);">
-            <div class="card-head">
-              <span class="field-lbl" style="margin:0;">Variants (Full, Half, Normal, Large)</span>
-              <button type="button" id="btnAddVarRow" class="btn-3d btn-neutral-3d sm">+ Variant</button>
-            </div>
-            ${state.draftVariants.map((v, idx) => `
-              <div class="variant-row">
-                <input type="text" class="input-3d" data-vname="${idx}" placeholder="Variant (Full / Half)" value="${esc(v.name)}" />
-                <input type="number" class="input-3d" data-vprice="${idx}" placeholder="Price PKR" value="${esc(v.pricePkr)}" min="1" />
-                <button type="button" class="btn-3d btn-danger-3d sm" data-vdel="${idx}">X</button>
-              </div>`).join('')}
-          </div>
-
-          <button type="button" id="btnSaveMenuItem" class="btn-3d btn-success-3d full-w" style="margin-top:10px;">
-            ${editingItem ? 'Update Menu Item' : 'Save Item / Deal to Live Menu'}
-          </button>
-        </article>
-
-        <div class="form-grid cols-2" style="margin-bottom:10px;">
-          <input type="search" id="inpMenuSearch" class="input-3d" placeholder="Filter live menu items..." value="${esc(state.menuSearch)}" />
-          <select id="selMenuCatFilter" class="select-3d">
-            <option value="All">All Categories (${state.menuItems.length})</option>
-            ${allCategories.map((c) => `<option value="${esc(c)}" ${state.menuCatFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
-          </select>
-        </div>
-
-        <div class="grid-2">
-          ${items.map((it) => `
-            <article class="card-3d">
-              <div style="display:flex;gap:10px;align-items:center;">
-                ${it.imageUrl ? `<img src="${esc(it.imageUrl)}" class="menu-thumb" alt="" loading="lazy" />` : ''}
-                <div style="flex:1;">
-                  <div class="card-head"><strong>${esc(it.name)}</strong><span class="badge ${it.available === false ? 'danger' : 'success'}">${fmtPkr(it.pricePkr)}</span></div>
-                  <p class="card-meta">${esc(it.categoryName)} ${Array.isArray(it.variants) && it.variants.length ? `• Variants: ${it.variants.map((v) => `${esc(v.name)} (${fmtPkr(v.pricePkr)})`).join(', ')}` : ''}</p>
-                </div>
-              </div>
-              <div style="display:flex;gap:8px;margin-top:8px;">
-                <button type="button" class="btn-3d btn-primary-3d sm" data-edit-menu="${esc(it.id)}">Edit</button>
-                <button type="button" class="btn-3d btn-neutral-3d sm" data-tog-avail="${esc(it.id)}">${it.available === false ? 'Enable' : 'Out of Stock'}</button>
-                <button type="button" class="btn-3d btn-danger-3d sm" data-del-menu="${esc(it.id)}">Remove</button>
-              </div>
-            </article>`).join('') || '<div class="card-3d empty-state">No menu items match your filter.</div>'}
-        </div>
-      `;
-    }
-
-    // 10. DINING TABLES & SCANNABLE QR CODES
-    else if (mod === 'tables') {
-      const baseUrl = (state.settings.customerWebsiteUrl || DEFAULT_CUSTOMER_WEBSITE_URL).replace(/\/+$/, '') + '/';
-      root.innerHTML = `
-        <article class="card-3d">
-          <div class="card-head">
-            <h3 class="card-title">Dining Tables (${state.tables.length}) — Dynamic Master Config</h3>
-            <button type="button" id="btnSeedTables" class="btn-3d btn-neutral-3d sm">Seed Hall &amp; 2nd Floor</button>
-          </div>
-          <div class="form-grid cols-3" style="margin-bottom:12px;">
-            <select id="newTblZone" class="select-3d">
-              <option value="Hall">Hall</option>
-              <option value="2nd Floor">2nd Floor</option>
-              <option value="VIP Family">VIP Family</option>
-            </select>
-            <input type="text" id="newTblNum" class="input-3d" placeholder="Table # or Name" />
-            <div style="display:flex;gap:6px;">
-              <input type="number" id="newTblSeats" class="input-3d" value="4" min="1" max="20" />
-              <button type="button" id="btnAddDiningTable" class="btn-3d btn-primary-3d">+</button>
-            </div>
-          </div>
-
-          <div class="grid-2">
-            ${state.tables.map((t) => `
-              <div class="order-row-item">
-                <div>
-                  <strong>${esc(t.label)}</strong> • ${esc(t.zone)} (${t.capacity}s)
-                  <span class="badge ${t.status === 'occupied' ? 'danger' : 'success'}" style="margin-left:6px;">${esc(t.status.toUpperCase())}</span>
-                </div>
-                <div style="display:flex;gap:6px;">
-                  ${t.status === 'occupied' ? `<button type="button" class="btn-3d btn-warning-3d sm" data-release-table="${esc(t.id)}">Release</button>` : ''}
-                  <button type="button" class="btn-3d btn-danger-3d sm" data-del-table="${esc(t.id)}">Remove</button>
-                </div>
-              </div>`).join('') || '<p class="muted-sm">No tables configured yet.</p>'}
-          </div>
-        </article>
-
-        <article class="card-3d border-primary">
-          <div class="card-head">
-            <h3 class="card-title">Table QR Codes (Auto-Selects Dine-In &amp; Table #)</h3>
-            <button type="button" id="btnPrintAllQr" class="btn-3d btn-primary-3d sm">Print All QRs (${state.tables.length})</button>
-          </div>
-
-          <div class="form-grid cols-2" style="margin:10px 0;">
-            <input type="url" id="inpCustSiteUrl" class="input-3d" value="${esc(baseUrl)}" />
-            <button type="button" id="btnSaveSiteUrl" class="btn-3d btn-primary-3d">Save Website URL</button>
-          </div>
-
-          <div class="grid-3" style="margin-top:12px;">
-            ${state.tables.map((t) => {
-              const qrUrl = `${baseUrl}?tableId=${encodeURIComponent(t.id)}&orderType=dine_in`;
-              return `
-                <div class="qr-card-3d">
-                  <strong>${esc(t.label)}</strong>
-                  <span class="muted-sm">${esc(t.zone)} • ${t.capacity} seats</span>
-                  <div class="qr-img-frame">${getScannableQrHtml(qrUrl, 136)}</div>
-                  <div class="action-bar-2" style="width:100%;margin-bottom:0;">
-                    <button type="button" class="btn-3d btn-neutral-3d sm" data-copy-qr="${esc(qrUrl)}">Copy</button>
-                    <button type="button" class="btn-3d btn-primary-3d sm" data-print-single-qr="${esc(t.id)}">Print</button>
-                  </div>
-                </div>`;
-            }).join('')}
-          </div>
-        </article>
-      `;
-    }
-
-    // 11. DAILY / MONTHLY Z-REPORT & FINANCIAL RECONCILIATION
-    else if (mod === 'zreport') {
-      const rangeOrders = state.orders.filter((o) => isWithinFilter(o.createdAt, state.reportRange));
-      const rangeExp = state.expenses.filter((e) => isWithinFilter(e.createdAt, state.reportRange));
-      const rangeAssign = state.assignments.filter((a) => isWithinFilter(a.assignedAt || a.updatedAt, state.reportRange));
-      const rec = reconcileFinancialReport({
-        orders: rangeOrders,
-        expenses: rangeExp,
-        assignments: rangeAssign,
-        openingCashPkr: state.openingCashDrawer
-      });
-
-      root.innerHTML = `
-        <article class="card-3d border-primary">
-          <div class="card-head" style="flex-wrap:wrap;gap:8px;">
-            <h3 class="card-title">Financial Reconciliation &amp; Z-Report</h3>
-            <div style="display:flex;gap:8px;">
-              <select id="selReportRange" class="select-3d" style="max-width:140px;">
-                <option value="today" ${state.reportRange === 'today' ? 'selected' : ''}>Today</option>
-                <option value="7d" ${state.reportRange === '7d' ? 'selected' : ''}>Last 7 Days</option>
-                <option value="month" ${state.reportRange === 'month' ? 'selected' : ''}>This Month</option>
-                <option value="all" ${state.reportRange === 'all' ? 'selected' : ''}>All Time</option>
-              </select>
-              <button type="button" id="btnPrintZReportPdf" class="btn-3d btn-primary-3d sm">Export PDF</button>
-            </div>
-          </div>
-
-          <div class="form-grid cols-2" style="margin:10px 0;">
-            <input type="number" id="inpOpeningCash" class="input-3d" value="${state.openingCashDrawer}" min="0" />
-            <button type="button" id="btnUpdateOpeningCash" class="btn-3d btn-neutral-3d">Update Opening Float</button>
-          </div>
-
-          <div class="kpi-grid">
-            <div class="kpi-card-3d"><span class="kpi-lbl">Gross Sales (${rec.totalOrders} ord)</span><strong>${fmtPkr(rec.grossSalesPkr)}</strong><span class="kpi-sub">Discounts: -${fmtPkr(rec.discountsPkr)} • Deliv: +${fmtPkr(rec.deliveryFeesPkr)}</span></div>
-            <div class="kpi-card-3d success"><span class="kpi-lbl">Verified Cash Paid</span><strong>${fmtPkr(rec.cashPaidPkr)}</strong><span class="kpi-sub">Digital Paid: ${fmtPkr(rec.digitalPaidPkr)}</span></div>
-            <div class="kpi-card-3d warn"><span class="kpi-lbl">Expenses &amp; Refunds</span><strong>-${fmtPkr(rec.expensesPkr + rec.refundedPkr)}</strong><span class="kpi-sub">Exp: ${fmtPkr(rec.expensesPkr)} • Ref: ${fmtPkr(rec.refundedPkr)}</span></div>
-            <div class="kpi-card-3d success"><span class="kpi-lbl">Expected Cash Drawer</span><strong>${fmtPkr(rec.expectedCashDrawerPkr)}</strong><span class="kpi-sub">Unpaid Bal: ${fmtPkr(rec.unpaidBalancePkr)}</span></div>
-          </div>
-
-          <p class="card-meta" style="margin-top:10px;">
-            COD Custody: With Rider <strong>${fmtPkr(rec.codWithRiderPkr)}</strong> • Submitted <strong>${fmtPkr(rec.codSubmittedPkr)}</strong> • Counter Received <strong>${fmtPkr(rec.codReceivedByCounterPkr)}</strong> • Discrepancy <strong>${rec.codDiscrepancyPkr >= 0 ? '+' : ''}${rec.codDiscrepancyPkr} PKR</strong>
-          </p>
-        </article>
-
-        <article class="card-3d">
-          <h3 class="card-title" style="margin-bottom:8px;">Record Cash Expense</h3>
-          <div class="form-grid cols-3" style="margin-bottom:10px;">
-            <input type="text" id="expTitle" class="input-3d" placeholder="Expense reason (e.g. Meat, Gas, Vegetables)" />
-            <input type="number" id="expAmount" class="input-3d" placeholder="Amount PKR" min="1" />
-            <button type="button" id="btnAddExpense" class="btn-3d btn-warning-3d">Record Expense</button>
-          </div>
-          ${rangeExp.slice(0, 15).map((e) => `
-            <div class="order-row-item">
-              <span><strong>${esc(e.title || e.reason || 'Expense')}</strong></span>
-              <span class="badge danger">-${fmtPkr(e.amountPkr)}</span>
-            </div>`).join('') || '<p class="muted-sm">No expenses recorded in this period.</p>'}
-        </article>
-      `;
-    }
-
-    // 12. PERSONAL AI MANAGER (WITH MANDATORY CONFIRMATION CARD)
-    else if (mod === 'ai') {
-      root.innerHTML = `
-        <article class="card-3d border-primary">
-          <div class="card-head">
-            <h3 class="card-title">Personal AI Operations Manager</h3>
-            <span class="badge primary">${state.settings.aiBackendEndpoint ? 'SERVER PROXY' : 'LOCAL ANALYTICS'}</span>
-          </div>
-          <div class="ai-chips">
-            <button type="button" class="chip-btn" data-ai-cmd="Aaj Tandoor par kitni rotis sale huin aur Bar B Q kitna sale hua?">Tandoor &amp; BBQ Sales</button>
-            <button type="button" class="chip-btn" data-ai-cmd="Aaj kitne customers aaye hain aur unke kya naam hain?">Today's Customers</button>
-            <button type="button" class="chip-btn" data-ai-cmd="Aaj ki daily report PDF bana kar do">Generate PDF Report</button>
-            <button type="button" class="chip-btn" data-ai-cmd="Usman Rider ka account suspend kar do">Propose Suspend Rider</button>
-          </div>
-          <div class="ai-log">
-            ${state.aiChat.map((m) => `<div class="ai-bubble ${m.role}">${esc(m.text)}</div>`).join('')}
-            ${state.aiLoading ? '<div class="ai-bubble bot">Processing request...</div>' : ''}
-          </div>
-          ${state.pendingAiAction ? `
-            <div style="margin-top:10px;padding:12px;border-radius:12px;border:1.5px solid #f59e0b;background:rgba(245,158,11,0.12);">
-              <strong>Confirmation Required for AI Proposed Action</strong>
-              <p class="card-meta" style="margin:4px 0 8px;">Action: <code>${esc(state.pendingAiAction.type)}</code> • Target: <strong>${esc(state.pendingAiAction.targetName)}</strong></p>
-              <div class="action-bar-2" style="margin-bottom:0;">
-                <button type="button" id="btnConfirmAiAction" class="btn-3d btn-danger-3d sm">Approve &amp; Execute (Audit Logged)</button>
-                <button type="button" id="btnRejectAiAction" class="btn-3d btn-neutral-3d sm">Reject</button>
-              </div>
-            </div>` : ''}
-          <div style="display:flex;gap:8px;margin-top:10px;">
-            <input type="text" id="inpAiCmd" class="input-3d" placeholder="Ask anything or propose a command..." />
-            <button type="button" id="btnRunAiCmd" class="btn-3d btn-primary-3d">Send</button>
-          </div>
-        </article>
-      `;
-    }
-
-    // 13. ECOSYSTEM ACCOUNT MANAGEMENT (PART 4)
-    else if (mod === 'accounts') {
-      const allAccounts = buildUnifiedAccountsList();
-      const q = state.accountSearch.trim().toLowerCase();
-      const counts = {
-        all: allAccounts.length,
-        customer: allAccounts.filter((a) => a.role === 'customer').length,
-        counter: allAccounts.filter((a) => a.role === 'counter').length,
-        waiter: allAccounts.filter((a) => a.role === 'waiter').length,
-        rider: allAccounts.filter((a) => a.role === 'rider').length,
-        admin: allAccounts.filter((a) => a.role === 'admin').length
-      };
-      const blockedCount = allAccounts.filter((a) => a.blocked || a.status === 'blocked' || a.status === 'suspended').length;
-      const activeLocSessions = state.locationSessions.filter((s) => s.isActive);
-
-      const filtered = allAccounts.filter((a) => {
-        if (state.accountCategory !== 'all' && a.role !== state.accountCategory) return false;
-        if (!q) return true;
-        return (
-          String(a.name || '').toLowerCase().includes(q) ||
-          String(a.phone || '').toLowerCase().includes(q) ||
-          String(a.email || '').toLowerCase().includes(q) ||
-          String(a.uid || '').toLowerCase().includes(q) ||
-          String(a.role || '').toLowerCase().includes(q)
-        );
-      });
-
-      const catTabs = [
-        ['all', `All (${counts.all})`],
-        ['customer', `Customers (${counts.customer})`],
-        ['counter', `Counter (${counts.counter})`],
-        ['waiter', `Waiters (${counts.waiter})`],
-        ['rider', `Riders (${counts.rider})`],
-        ['admin', `Admins (${counts.admin})`]
-      ];
-
-      root.innerHTML = `
-        <div class="kpi-grid-4">
-          <article class="kpi-card-3d"><span class="kpi-label">Total Accounts</span><strong class="kpi-val">${counts.all}</strong><span class="kpi-sub">${counts.customer} Customers • ${counts.rider + counts.waiter + counts.counter} Staff</span></article>
-          <article class="kpi-card-3d"><span class="kpi-label">Online Staff / Riders</span><strong class="kpi-val">${allAccounts.filter((a) => a.isOnline).length}</strong><span class="kpi-sub">Active duty right now</span></article>
-          <article class="kpi-card-3d"><span class="kpi-label">Active Live GPS</span><strong class="kpi-val">${activeLocSessions.length}</strong><span class="kpi-sub">Permission-active sharing</span></article>
-          <article class="kpi-card-3d"><span class="kpi-label">Blocked / Suspended</span><strong class="kpi-val" style="color:var(--danger);">${blockedCount}</strong><span class="kpi-sub">Enforced via Firestore Rules</span></article>
-        </div>
-
-        <article class="card-3d" style="margin-top:12px;">
-          <div class="card-head" style="flex-wrap:wrap;gap:8px;">
-            <h3 class="card-title">Ecosystem Account Directory (${filtered.length})</h3>
-            <input type="search" id="acctSearchInput" class="input-3d" style="max-width:260px;" placeholder="Search name, phone, email, UID..." value="${esc(state.accountSearch)}" />
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0;">
-            ${catTabs.map(([id, label]) => `<button type="button" class="btn-3d ${state.accountCategory === id ? 'btn-primary-3d' : 'btn-neutral-3d'}" data-acct-cat="${id}">${label}</button>`).join('')}
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Account</th>
-                  <th>Contact</th>
-                  <th>Role</th>
-                  <th>Status & Presence</th>
-                  <th>Activity</th>
-                  <th>Controls</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${filtered.length ? filtered.map((a) => {
-                  const stBadge = a.blocked || a.status === 'blocked'
-                    ? '<span class="badge danger">BLOCKED</span>'
-                    : (a.status === 'suspended' ? '<span class="badge warning">SUSPENDED</span>'
-                      : (a.status === 'deleted' ? '<span class="badge danger">DELETED</span>'
-                        : (a.status === 'pending' ? '<span class="badge warning">PENDING</span>' : '<span class="badge success">ACTIVE</span>')));
-                  const gpsBadge = a.liveLocationSession ? ' <span class="badge primary">LIVE GPS</span>' : '';
-                  const onlineBadge = a.isOnline ? ' <span class="badge success">ONLINE</span>' : '';
-                  const createdStr = a.createdAt ? new Date(a.createdAt).toLocaleDateString() : '—';
-                  const lastStr = a.lastActivityAt ? new Date(a.lastActivityAt).toLocaleDateString() : '—';
-                  return `
-                    <tr>
-                      <td>
-                        <div style="display:flex;align-items:center;gap:8px;">
-                          ${a.photoUrl ? `<img src="${esc(a.photoUrl)}" alt="" style="width:28px;height:28px;border-radius:999px;object-fit:cover;" />` : `<span class="badge primary" style="width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:999px;">${esc((a.name || 'U')[0].toUpperCase())}</span>`}
-                          <div>
-                            <strong>${esc(a.name)}</strong>
-                            <div style="font-size:11px;color:var(--text-muted);">${esc(a.uid.slice(0, 14))}${a.uid.length > 14 ? '…' : ''}</div>
-                          </div>
-                        </div>
-                      </td>
-                      <td>
-                        <div>${esc(a.phone || '—')}</div>
-                        <div style="font-size:11px;color:var(--text-muted);">${esc(a.email || '—')}</div>
-                      </td>
-                      <td><span class="badge primary">${esc(a.role.toUpperCase())}</span></td>
-                      <td>${stBadge}${onlineBadge}${gpsBadge}</td>
-                      <td>
-                        <div style="font-size:11px;">Created: ${esc(createdStr)}</div>
-                        <div style="font-size:11px;color:var(--text-muted);">Last: ${esc(lastStr)}${a.role === 'customer' ? ` • ${a.completedOrdersCount} orders` : ''}</div>
-                      </td>
-                      <td>
-                        <button type="button" class="btn-3d btn-primary-3d" data-open-account="${esc(a.uid)}">Details & Controls</button>
-                      </td>
-                    </tr>`;
-                }).join('') : '<tr><td colspan="6" class="empty-state">No accounts match this filter.</td></tr>'}
-              </tbody>
-            </table>
-          </div>
-        </article>
-
-        <article class="card-3d" style="margin-top:12px;">
-          <div class="card-head">
-            <h3 class="card-title">Authorized Live Location Sharing (${activeLocSessions.length})</h3>
-            <span class="badge primary">AUDIT-LOGGED ACCESS</span>
-          </div>
-          <div class="table-wrap" style="margin-top:8px;">
-            <table class="data-table">
-              <thead><tr><th>User</th><th>Role</th><th>Coordinates</th><th>Assigned Order</th><th>Action</th></tr></thead>
-              <tbody>
-                ${activeLocSessions.length ? activeLocSessions.map((s) => `
-                  <tr>
-                    <td><strong>${esc(s.ownerName || s.ownerUid)}</strong></td>
-                    <td><span class="badge primary">${esc(String(s.ownerRole || 'customer').toUpperCase())}</span></td>
-                    <td>${Number(s.lat || 0).toFixed(5)}, ${Number(s.lng || 0).toFixed(5)}</td>
-                    <td>${esc(s.assignedOrderId || 'General Delivery')}</td>
-                    <td>
-                      <button type="button" class="btn-3d btn-neutral-3d" data-view-live-loc="${esc(s.ownerUid)}" data-lat="${esc(String(s.lat || ''))}" data-lng="${esc(String(s.lng || ''))}">Open Map (Audit)</button>
-                    </td>
-                  </tr>`).join('') : '<tr><td colspan="5" class="empty-state">No active live location sharing sessions right now.</td></tr>'}
-              </tbody>
-            </table>
-          </div>
-        </article>
-      `;
-    }
-
-    // 14. IMMUTABLE AUDIT LOG VIEWER (ACCOUNT + OPERATIONAL)
-    else if (mod === 'audit') {
-      root.innerHTML = `
-        <article class="card-3d">
-          <div class="card-head">
-            <h3 class="card-title">Account Security Audit Log (${state.accountAuditLogs.length})</h3>
-            <span class="badge danger">IMMUTABLE</span>
-          </div>
-          <div class="table-wrap" style="margin-top:8px;">
-            <table class="data-table">
-              <thead><tr><th>Time</th><th>Action</th><th>Admin</th><th>Target UID</th><th>Reason / Summary</th></tr></thead>
-              <tbody>
-                ${state.accountAuditLogs.length ? state.accountAuditLogs.map((ev) => `
-                  <tr>
-                    <td>${esc(ev.clientTimestamp ? new Date(ev.clientTimestamp).toLocaleString() : '')}</td>
-                    <td><span class="badge danger">${esc(ev.action)}</span></td>
-                    <td>${esc(ev.adminName || ev.adminUid)}</td>
-                    <td><code>${esc(String(ev.targetUid || '').slice(0, 14))}</code></td>
-                    <td>${esc(ev.reason ? `${ev.summary} — Reason: ${ev.reason}` : ev.summary)}</td>
-                  </tr>`).join('') : '<tr><td colspan="5" class="empty-state">No account audit entries recorded yet.</td></tr>'}
-              </tbody>
-            </table>
-          </div>
-        </article>
-
-        <article class="card-3d" style="margin-top:12px;">
-          <div class="card-head">
-            <h3 class="card-title">Operational Audit Log (${state.auditEvents.length})</h3>
-            <span class="badge success">APPEND-ONLY</span>
-          </div>
-          <div class="table-wrap" style="margin-top:8px;">
-            <table class="data-table">
-              <thead><tr><th>Time</th><th>Action</th><th>Actor</th><th>Summary</th></tr></thead>
-              <tbody>
-                ${state.auditEvents.length ? state.auditEvents.map((ev) => `
-                  <tr>
-                    <td>${esc(ev.clientTimestamp ? new Date(ev.clientTimestamp).toLocaleString() : '')}</td>
-                    <td><span class="badge primary">${esc(ev.actionType)}</span></td>
-                    <td>${esc(ev.actorName || ev.actorUid)} (${esc(ev.actorRole || '')})</td>
-                    <td>${esc(ev.summary)}</td>
-                  </tr>`).join('') : '<tr><td colspan="4" class="empty-state">No audit events recorded yet.</td></tr>'}
-              </tbody>
-            </table>
-          </div>
-        </article>
-      `;
-    }
-  }
-
-  function openAccountDetailsDrawer(uid) {
-    const allAccounts = buildUnifiedAccountsList();
-    const acct = allAccounts.find((a) => a.uid === uid);
-    if (!acct) { showToast('Account not found', true); return; }
-    state.selectedAccountUid = uid;
-
-    const phoneKey = normalizePhoneKey(acct.phone);
-    const savedAddrs = state.customerAddresses.filter((ad) => ad.customerUid === uid);
-    const custOrders = state.orders.filter((o) =>
-      (o.customerUid && o.customerUid === uid) || (phoneKey && normalizePhoneKey(o.customerPhone) === phoneKey)
-    ).slice(0, 12);
-    const riderDeliveries = state.assignments.filter((a) => a.riderId === uid).slice(0, 12);
-    const waiterOrders = state.orders.filter((o) => o.createdByUid === uid || (o.serverName && o.serverName.toLowerCase() === String(acct.name || '').toLowerCase())).slice(0, 12);
-    const staffLogs = state.staffActivities.filter((s) => s.actorUid === uid).slice(0, 12);
-    const acctAudits = state.accountAuditLogs.filter((l) => l.targetUid === uid).slice(0, 10);
-
-    $('drawerTitle').textContent = `${acct.name} (${acct.role.toUpperCase()})`;
-    $('drawerSub').textContent = `UID: ${acct.uid} • Status: ${acct.blocked ? 'BLOCKED' : acct.status.toUpperCase()}`;
-    $('drawerBody').innerHTML = `
-      <div style="display:grid;gap:10px;">
-        <div class="card-3d" style="padding:10px;">
-          <div style="font-size:12px;font-weight:800;margin-bottom:6px;">Profile & Permitted Field Editor</div>
-          <div style="display:grid;gap:6px;">
-            <input type="text" id="acctEditName" class="input-3d" placeholder="Display Name" value="${esc(acct.name)}" />
-            <input type="tel" id="acctEditPhone" class="input-3d" placeholder="Phone Number" value="${esc(acct.phone)}" />
-            <div style="font-size:11px;color:var(--text-muted);">Email: ${esc(acct.email || 'Not linked')} • Created: ${esc(acct.createdAt ? new Date(acct.createdAt).toLocaleString() : '—')}</div>
-            <label style="font-size:11px;font-weight:700;">Authorized Role</label>
-            <select id="acctEditRole" class="input-3d">
-              ${['customer', 'waiter', 'counter', 'rider', 'admin'].map((r) => `<option value="${r}" ${acct.role === r ? 'selected' : ''}>${r.toUpperCase()}</option>`).join('')}
-            </select>
-            <button type="button" class="btn-3d btn-primary-3d" data-acct-save="${esc(acct.uid)}">Save Profile & Role (Audit Logged)</button>
-          </div>
-        </div>
-
-        <div class="card-3d" style="padding:10px;">
-          <div style="font-size:12px;font-weight:800;margin-bottom:6px;">Account Access & Security Controls</div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            ${acct.blocked
-              ? `<button type="button" class="btn-3d btn-primary-3d" data-acct-action="unblock" data-acct-uid="${esc(acct.uid)}">Unblock Account</button>`
-              : `<button type="button" class="btn-3d btn-danger-3d" data-acct-action="block" data-acct-uid="${esc(acct.uid)}">Block Account</button>`}
-            ${acct.status === 'suspended'
-              ? `<button type="button" class="btn-3d btn-primary-3d" data-acct-action="reactivate" data-acct-uid="${esc(acct.uid)}">Reactivate</button>`
-              : `<button type="button" class="btn-3d btn-neutral-3d" data-acct-action="suspend" data-acct-uid="${esc(acct.uid)}">Suspend</button>`}
-            <button type="button" class="btn-3d btn-danger-3d" data-acct-action="delete" data-acct-uid="${esc(acct.uid)}">Delete App Account</button>
-          </div>
-          <div style="font-size:11px;color:var(--text-muted);margin-top:6px;">
-            Note: Blocking enforces backend denial via Firestore Rules. Deleting removes only the Dera Shanwari app account and anonymizes PII — it NEVER deletes the user's Google Account.
-          </div>
-        </div>
-
-        ${acct.liveLocationSession ? `
-          <div class="card-3d" style="padding:10px;border-color:rgba(16,185,129,0.4);">
-            <div style="font-size:12px;font-weight:800;color:#10b981;">Active Live Location Sharing</div>
-            <div style="font-size:11px;">Coords: ${Number(acct.liveLocationSession.lat || 0).toFixed(5)}, ${Number(acct.liveLocationSession.lng || 0).toFixed(5)}</div>
-            <button type="button" class="btn-3d btn-neutral-3d" style="margin-top:6px;" data-view-live-loc="${esc(acct.uid)}" data-lat="${esc(String(acct.liveLocationSession.lat || ''))}" data-lng="${esc(String(acct.liveLocationSession.lng || ''))}">View Location on Map (Audit Logged)</button>
-          </div>` : ''}
-
-        ${savedAddrs.length ? `
-          <div class="card-3d" style="padding:10px;">
-            <div style="font-size:12px;font-weight:800;margin-bottom:4px;">Saved Addresses (${savedAddrs.length})</div>
-            ${savedAddrs.map((ad) => `<div style="font-size:11px;padding:3px 0;"><strong>${esc(ad.label || 'Address')}</strong>${ad.isDefault ? ' (Default)' : ''}: ${esc(ad.addressLine)}</div>`).join('')}
-          </div>` : ''}
-
-        ${acct.role === 'customer' ? `
-          <div class="card-3d" style="padding:10px;">
-            <div style="font-size:12px;font-weight:800;margin-bottom:4px;">Customer Orders (${acct.completedOrdersCount} Completed)</div>
-            ${custOrders.length ? custOrders.map((o) => `<div style="font-size:11px;padding:3px 0;border-bottom:1px solid var(--border);">#${esc(o.orderNumber)} • ${esc(o.status.toUpperCase())} • ${fmtPkr(o.totalPkr)} • ${esc(o.createdAt ? new Date(o.createdAt).toLocaleDateString() : '')}</div>`).join('') : '<div style="font-size:11px;color:var(--text-muted);">No orders linked yet.</div>'}
-          </div>` : ''}
-
-        ${acct.role === 'rider' ? `
-          <div class="card-3d" style="padding:10px;">
-            <div style="font-size:12px;font-weight:800;margin-bottom:4px;">Rider Delivery History (${riderDeliveries.length})</div>
-            ${riderDeliveries.length ? riderDeliveries.map((a) => `<div style="font-size:11px;padding:3px 0;border-bottom:1px solid var(--border);">#${esc(a.orderNumber)} • ${esc(a.status.toUpperCase())} • COD: ${fmtPkr(a.cashCollectedPkr || a.cashDuePkr)} (${esc(a.cashHandoverStatus)})</div>`).join('') : '<div style="font-size:11px;color:var(--text-muted);">No deliveries yet.</div>'}
-          </div>` : ''}
-
-        ${(acct.role === 'waiter' || acct.role === 'counter') ? `
-          <div class="card-3d" style="padding:10px;">
-            <div style="font-size:12px;font-weight:800;margin-bottom:4px;">${acct.role === 'counter' ? 'Counter Transactions' : 'Waiter Table Orders'} (${waiterOrders.length})</div>
-            ${waiterOrders.length ? waiterOrders.map((o) => `<div style="font-size:11px;padding:3px 0;border-bottom:1px solid var(--border);">#${esc(o.orderNumber)} • ${esc(o.tableLabel || o.orderType)} • ${fmtPkr(o.totalPkr)} • ${esc(o.paymentStatus)}</div>`).join('') : '<div style="font-size:11px;color:var(--text-muted);">No recent orders found.</div>'}
-          </div>` : ''}
-
-        ${(staffLogs.length || acctAudits.length) ? `
-          <div class="card-3d" style="padding:10px;">
-            <div style="font-size:12px;font-weight:800;margin-bottom:4px;">Recent Activity & Audit History</div>
-            ${acctAudits.map((l) => `<div style="font-size:11px;padding:2px 0;">[AUDIT] <strong>${esc(l.action)}</strong> — ${esc(l.summary)}${l.reason ? ` (${esc(l.reason)})` : ''}</div>`).join('')}
-            ${staffLogs.map((s) => `<div style="font-size:11px;padding:2px 0;">[ACT] ${esc(s.actionType || s.action || '')} — ${esc(s.summary || '')}</div>`).join('')}
-          </div>` : ''}
-      </div>
-    `;
-    $('detailDrawerBackdrop').classList.remove('hidden');
-  }
-
-  // ---------------- IMAGE COMPRESSION ----------------
-  function compressImage(file) {
-    return new Promise((resolve, reject) => {
-      const r = new FileReader();
-      r.onerror = () => reject(new Error('Failed to read image file'));
-      r.onload = (ev) => {
-        const img = new Image();
-        img.onerror = () => reject(new Error('Invalid image file'));
-        img.onload = () => {
-          const c = document.createElement('canvas');
-          const sc = Math.min(1, 480 / img.width);
-          c.width = Math.round(img.width * sc);
-          c.height = Math.round(img.height * sc);
-          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-          resolve(c.toDataURL('image/jpeg', 0.78));
-        };
-        img.src = ev.target.result;
-      };
-      r.readAsDataURL(file);
-    });
-  }
-
-  // ---------------- EVENTS ----------------
-  function bindEvents() {
-    window.addEventListener('online', updateSyncBanner);
-    window.addEventListener('offline', updateSyncBanner);
-    setInterval(updateSyncBanner, 30000);
-
-    $('btnOpenSidebar').addEventListener('click', () => { $('sidebarDrawer').classList.add('open'); $('sidebarBackdrop').classList.remove('hidden'); });
-    const closeSide = () => { $('sidebarDrawer').classList.remove('open'); $('sidebarBackdrop').classList.add('hidden'); };
-    $('btnCloseSidebar').addEventListener('click', closeSide);
-    $('sidebarBackdrop').addEventListener('click', closeSide);
-
-    document.addEventListener('click', (e) => {
-      const nav = e.target.closest('[data-nav]');
-      if (nav) { state.activeModule = nav.dataset.nav; closeSide(); renderWorkspace(); }
-    });
-
-    $('btnTopRawBtTest').addEventListener('click', () => printViaRawBT(getSampleOrder(), 'customer'));
-    $('btnJumpAi').addEventListener('click', () => { state.activeModule = 'ai'; renderWorkspace(); });
-    $('btnToggleTheme').addEventListener('click', () => {
-      const isDark = document.documentElement.classList.toggle('dark');
-      document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
-    });
-    $('btnCloseDrawer').addEventListener('click', () => $('detailDrawerBackdrop').classList.add('hidden'));
-
-    // Order & Account Detail Drawer button listener
-    $('drawerBody').addEventListener('click', async (e) => {
-      const pBoth = e.target.closest('[data-rawbt-print]');
-      if (pBoth) {
-        const o = state.orders.find((x) => x.id === pBoth.dataset.rawbtPrint);
-        if (o) handleOrderPrint(o, 'both');
-        return;
-      }
-      const pKit = e.target.closest('[data-rawbt-kitchen]');
-      if (pKit) {
-        const o = state.orders.find((x) => x.id === pKit.dataset.rawbtKitchen);
-        if (o) printViaRawBT(o, 'kitchen');
-        return;
-      }
-
-      const viewLoc = e.target.closest('[data-view-live-loc]');
-      if (viewLoc) {
-        const targetUid = viewLoc.dataset.viewLiveLoc;
-        const lat = viewLoc.dataset.lat;
-        const lng = viewLoc.dataset.lng;
-        await logAccountAudit({
-          targetUid,
-          action: 'LOCATION_ACCESS_VIEWED',
-          reason: 'Authorized Admin operational live location check',
-          summary: `Admin viewed active live location of ${targetUid}`
-        });
-        window.open(`https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}`, '_blank', 'noopener,noreferrer');
-        showToast('Live location opened & access audit-logged');
-        return;
-      }
-
-      const saveAcctBtn = e.target.closest('[data-acct-save]');
-      if (saveAcctBtn) {
-        const uid = saveAcctBtn.dataset.acctSave;
-        const allAccounts = buildUnifiedAccountsList();
-        const prev = allAccounts.find((a) => a.uid === uid);
-        const name = $('acctEditName')?.value.trim() || prev?.name || '';
-        const phone = $('acctEditPhone')?.value.trim() || '';
-        const nextRole = $('acctEditRole')?.value || prev?.role || 'customer';
-        if (!name) { showToast('Display Name is required', true); return; }
-        await withActionLock(`acct_save_${uid}`, saveAcctBtn, async () => {
-          try {
-            const phoneKey = normalizePhoneKey(phone);
-            await setDoc(doc(db, 'users', uid), {
-              uid, displayName: name, name, phone, phoneKey, role: nextRole, updatedAt: serverTimestamp()
-            }, { merge: true });
-            if (nextRole === 'customer') {
-              await setDoc(doc(db, 'customers', uid), {
-                uid, displayName: name, name, phone, phoneKey, updatedAt: serverTimestamp()
-              }, { merge: true });
-            } else if (nextRole === 'admin') {
-              await setDoc(doc(db, 'admins', uid), { id: uid, uid, name, phone, role: 'admin', active: true, updatedAt: serverTimestamp() }, { merge: true });
-            } else if (nextRole === 'rider') {
-              await setDoc(doc(db, 'riders', uid), { id: uid, uid, name, phone, role: 'rider', status: 'approved', approvalStatus: 'approved', updatedAt: serverTimestamp() }, { merge: true });
-            } else if (nextRole === 'waiter' || nextRole === 'counter') {
-              await setDoc(doc(db, 'waiters', uid), {
-                id: uid, uid, name, phone, role: nextRole, status: 'approved', approvalStatus: 'approved',
-                permissions: { canSettleTable: nextRole === 'counter', canReleaseTable: nextRole === 'counter' },
-                updatedAt: serverTimestamp()
-              }, { merge: true });
-            }
-            await logAccountAudit({
-              targetUid: uid,
-              action: prev && prev.role !== nextRole ? 'PERMISSION_CHANGED' : 'PROFILE_UPDATED',
-              before: prev ? { name: prev.name, phone: prev.phone, role: prev.role } : null,
-              after: { name, phone, role: nextRole },
-              summary: `Updated account ${uid}: ${name} (${nextRole})`
-            });
-            showToast('Account profile & role updated & audit-logged');
-            openAccountDetailsDrawer(uid);
-          } catch (err) {
-            showToast('Account update failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      const actBtn = e.target.closest('[data-acct-action]');
-      if (actBtn) {
-        const uid = actBtn.dataset.acctUid;
-        const action = actBtn.dataset.acctAction;
-        const allAccounts = buildUnifiedAccountsList();
-        const acct = allAccounts.find((a) => a.uid === uid);
-        if (!acct) return;
-
-        const isDelete = action === 'delete';
-        const isBlock = action === 'block';
-        const isSuspend = action === 'suspend';
-        const conf = await showConfirmDialog({
-          title: isDelete ? 'Delete Dera Shanwari App Account'
-            : (isBlock ? 'Block Account (Backend Enforced)'
-              : (isSuspend ? 'Suspend Account' : (action === 'unblock' ? 'Unblock Account' : 'Reactivate Account'))),
-          message: isDelete
-            ? `Permanently delete the Dera Shanwari application account for ${acct.name} (${uid})? Personal profile data will be anonymized and live location sessions stopped while legally required financial/order records remain preserved in anonymized form. IMPORTANT: This deletes ONLY the Dera Shanwari app account — it does NOT delete the user's Google Account.`
-            : `Confirm "${action.toUpperCase()}" on ${acct.name} (${acct.role.toUpperCase()} • ${uid})?`,
-          confirmLabel: isDelete ? 'Delete App Account' : action.toUpperCase(),
-          danger: isDelete || isBlock || isSuspend,
-          requireReason: isDelete || isBlock || isSuspend
-        });
-        if (!conf.confirmed) return;
-
-        await withActionLock(`acct_${action}_${uid}`, actBtn, async () => {
-          try {
-            const stopLoc = async () => {
-              await setDoc(doc(db, 'locationSharingSessions', uid), { isActive: false, stoppedAt: serverTimestamp(), updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              await setDoc(doc(db, 'locationSharingSessions', `rider_${uid}`), { isActive: false, stoppedAt: serverTimestamp(), updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-            };
-
-            if (action === 'block' || action === 'suspend') {
-              const blockedFlag = action === 'block';
-              const nextSt = blockedFlag ? 'blocked' : 'suspended';
-              await setDoc(doc(db, 'users', uid), { uid, blocked: blockedFlag, status: nextSt, blockedReason: conf.reason || '', updatedAt: serverTimestamp() }, { merge: true });
-              if (acct.role === 'customer') await setDoc(doc(db, 'customers', uid), { blocked: blockedFlag, status: nextSt, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              if (acct.role === 'rider') await setDoc(doc(db, 'riders', uid), { blocked: blockedFlag, status: nextSt, approvalStatus: nextSt, isOnline: false, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              if (acct.role === 'waiter' || acct.role === 'counter') await setDoc(doc(db, 'waiters', uid), { blocked: blockedFlag, status: nextSt, approvalStatus: nextSt, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              if (acct.role === 'admin' && uid !== state.user.uid) await setDoc(doc(db, 'admins', uid), { blocked: blockedFlag, active: false, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              await stopLoc();
-              await logAccountAudit({
-                targetUid: uid,
-                action: blockedFlag ? 'ACCOUNT_BLOCKED' : 'ACCOUNT_SUSPENDED',
-                reason: conf.reason || '',
-                before: { status: acct.status, blocked: acct.blocked },
-                after: { status: nextSt, blocked: blockedFlag },
-                summary: `${blockedFlag ? 'Blocked' : 'Suspended'} ${acct.name} (${acct.role})`
-              });
-              showToast(`Account ${nextSt.toUpperCase()} (enforced in backend)`);
-            } else if (action === 'unblock' || action === 'reactivate') {
-              await setDoc(doc(db, 'users', uid), { uid, blocked: false, status: 'active', blockedReason: '', updatedAt: serverTimestamp() }, { merge: true });
-              if (acct.role === 'customer') await setDoc(doc(db, 'customers', uid), { blocked: false, status: 'active', updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              if (acct.role === 'rider') await setDoc(doc(db, 'riders', uid), { blocked: false, status: 'approved', approvalStatus: 'approved', updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              if (acct.role === 'waiter' || acct.role === 'counter') await setDoc(doc(db, 'waiters', uid), { blocked: false, status: 'approved', approvalStatus: 'approved', updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              if (acct.role === 'admin') await setDoc(doc(db, 'admins', uid), { blocked: false, active: true, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              await logAccountAudit({
-                targetUid: uid,
-                action: action === 'unblock' ? 'ACCOUNT_UNBLOCKED' : 'ACCOUNT_REACTIVATED',
-                reason: conf.reason || '',
-                before: { status: acct.status, blocked: acct.blocked },
-                after: { status: 'active', blocked: false },
-                summary: `${action === 'unblock' ? 'Unblocked' : 'Reactivated'} ${acct.name} (${acct.role})`
-              });
-              showToast('Account reactivated & audit-logged');
-            } else if (action === 'delete') {
-              await setDoc(doc(db, 'users', uid), {
-                uid, displayName: 'Deleted User', name: 'Deleted User', phone: '', phoneKey: '', email: '', photoUrl: '',
-                blocked: true, status: 'deleted', deletedAt: serverTimestamp(), updatedAt: serverTimestamp()
-              }, { merge: true });
-              await setDoc(doc(db, 'customers', uid), {
-                uid, displayName: 'Deleted Customer', name: 'Deleted Customer', phone: '', phoneKey: '', email: '', photoUrl: '',
-                defaultAddress: '', blocked: true, status: 'deleted', liveLocationSharingEnabled: false, deletedAt: serverTimestamp(), updatedAt: serverTimestamp()
-              }, { merge: true }).catch(() => {});
-              if (acct.role === 'rider') await setDoc(doc(db, 'riders', uid), { blocked: true, status: 'deleted', approvalStatus: 'rejected', isOnline: false, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              if (acct.role === 'waiter' || acct.role === 'counter') await setDoc(doc(db, 'waiters', uid), { blocked: true, status: 'deleted', approvalStatus: 'rejected', updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-              await stopLoc();
-              await logAccountAudit({
-                targetUid: uid,
-                action: 'ACCOUNT_DELETED',
-                reason: conf.reason || '',
-                before: { name: acct.name, role: acct.role, status: acct.status },
-                after: { status: 'deleted', anonymized: true, googleAccountAffected: false },
-                summary: `Deleted Dera Shanwari app account ${uid} (PII anonymized; Google account unaffected)`
-              });
-              showToast('Dera Shanwari app account deleted & anonymized (Google Account unaffected)');
-              $('detailDrawerBackdrop').classList.add('hidden');
-            }
-            renderWorkspace();
-            if (action !== 'delete') openAccountDetailsDrawer(uid);
-          } catch (err) {
-            showToast('Account action failed: ' + err.message, true);
-          }
-        });
-      }
-    });
-
-    $('workspaceContainer').addEventListener('change', async (e) => {
-      const t = e.target;
-      if (t.id === 'selSectionRange') { state.sectionDateFilter = t.value; renderWorkspace(); }
-      if (t.id === 'selReportRange') { state.reportRange = t.value; renderWorkspace(); }
-      if (t.id === 'selOrderStatus') { state.orderStatusFilter = t.value; renderWorkspace(); }
-      if (t.id === 'selMenuCatFilter') { state.menuCatFilter = t.value; renderWorkspace(); }
-      if (t.dataset.pfeat) { state.parchi.features[t.dataset.pfeat] = t.checked; renderWorkspace(); }
-      if (t.id === 'newMenuImgFile' && t.files && t.files[0]) {
-        try {
-          state.draftImageDataUrl = await compressImage(t.files[0]);
-          showToast('Product Image Ready');
-        } catch (err) {
-          showToast(err.message, true);
-        }
-      }
-    });
-
-    $('workspaceContainer').addEventListener('input', (e) => {
-      const t = e.target;
-      if (t.id === 'inpOrderSearch') { state.orderSearch = t.value; renderWorkspace(); return; }
-      if (t.id === 'inpMenuSearch') { state.menuSearch = t.value; renderWorkspace(); return; }
-      if (t.id === 'acctSearchInput') { state.accountSearch = t.value; renderWorkspace(); return; }
-      if (t.id === 'pHeaderTitle') state.parchi.headerTitle = t.value;
-      if (t.id === 'pHeaderSub') state.parchi.headerSubtitle = t.value;
-      if (t.id === 'pPhoneOver') state.parchi.phoneOverride = t.value;
-      if (t.id === 'pKitchenHead') state.parchi.kitchenHeading = t.value;
-      if (t.id === 'pTopBanner') state.parchi.topBanner = t.value;
-      if (t.id === 'pPreNote') state.parchi.preItemsNote = t.value;
-      if (t.id === 'pPostNote') state.parchi.postTotalNote = t.value;
-      if (t.id === 'pUrduGreet') state.parchi.urduGreeting = t.value;
-      if (t.dataset.vname !== undefined) state.draftVariants[Number(t.dataset.vname)].name = t.value;
-      if (t.dataset.vprice !== undefined) state.draftVariants[Number(t.dataset.vprice)].pricePkr = t.value;
-    });
-
-    $('workspaceContainer').addEventListener('keydown', (e) => {
-      if (e.target.id === 'inpAiCmd' && e.key === 'Enter') {
-        const q = e.target.value.trim();
-        e.target.value = '';
-        askPersonalAiManager(q);
-      }
-    });
-
-    $('workspaceContainer').addEventListener('click', async (e) => {
-      const t = e.target;
-
-      const acctCat = t.closest('[data-acct-cat]');
-      if (acctCat) { state.accountCategory = acctCat.dataset.acctCat; renderWorkspace(); return; }
-      const openAcct = t.closest('[data-open-account]');
-      if (openAcct) { openAccountDetailsDrawer(openAcct.dataset.openAccount); return; }
-      const wsViewLoc = t.closest('[data-view-live-loc]');
-      if (wsViewLoc) {
-        const targetUid = wsViewLoc.dataset.viewLiveLoc;
-        await logAccountAudit({
-          targetUid,
-          action: 'LOCATION_ACCESS_VIEWED',
-          reason: 'Authorized Admin operational live location check',
-          summary: `Admin viewed active live location of ${targetUid}`
-        });
-        window.open(`https://www.google.com/maps?q=${encodeURIComponent(`${wsViewLoc.dataset.lat},${wsViewLoc.dataset.lng}`)}`, '_blank', 'noopener,noreferrer');
-        showToast('Live location opened & access audit-logged');
-        return;
-      }
-
-      const openDept = t.closest('[data-open-dept]');
-      if (openDept) { state.activeFoodSection = openDept.dataset.openDept; state.activeModule = 'sections'; renderWorkspace(); return; }
-      const selDept = t.closest('[data-select-dept]');
-      if (selDept) { state.activeFoodSection = selDept.dataset.selectDept; renderWorkspace(); return; }
-
-      const pBoth = t.closest('[data-rawbt-print]');
-      if (pBoth) { const o = state.orders.find((x) => x.id === pBoth.dataset.rawbtPrint); if (o) handleOrderPrint(o, 'both'); return; }
-      const pKit = t.closest('[data-rawbt-kitchen]');
-      if (pKit) { const o = state.orders.find((x) => x.id === pKit.dataset.rawbtKitchen); if (o) printViaRawBT(o, 'kitchen'); return; }
-
-      const ordStBtn = t.closest('[data-ord-status]');
-      if (ordStBtn) {
-        const oid = ordStBtn.dataset.ordStatus;
-        const nextSt = ordStBtn.dataset.nextSt;
-        await withActionLock(`ord_${oid}_${nextSt}`, ordStBtn, async () => {
-          try {
-            await updateOrderStatusAdmin(oid, nextSt);
-            showToast(`Order updated -> ${nextSt.toUpperCase()}`);
-          } catch (err) {
-            showToast('Update failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      const voidBtn = t.closest('[data-void-order]');
-      if (voidBtn) {
-        const oid = voidBtn.dataset.voidOrder;
-        const conf = await showConfirmDialog({
-          title: 'Cancel / Void Order',
-          message: 'Cancelling an order cannot be undone and will be logged in the immutable Audit Log.',
-          confirmLabel: 'Void Order',
-          danger: true,
-          requireReason: true
-        });
-        if (!conf.confirmed) return;
-        await withActionLock(`void_${oid}`, voidBtn, async () => {
-          try {
-            await updateOrderStatusAdmin(oid, 'cancelled', conf.reason);
-            showToast('Order Cancelled & Logged');
-          } catch (err) {
-            showToast('Void failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      const refBtn = t.closest('[data-refund-order]');
-      if (refBtn) {
-        const oid = refBtn.dataset.refundOrder;
-        const conf = await showConfirmDialog({
-          title: 'Issue Full Refund',
-          message: 'This will mark the order refunded & cancelled and deduct from financial reconciliation.',
-          confirmLabel: 'Confirm Refund',
-          danger: true,
-          requireReason: true
-        });
-        if (!conf.confirmed) return;
-        await withActionLock(`ref_${oid}`, refBtn, async () => {
-          try {
-            await issueOrderRefund(oid, conf.reason);
-            showToast('Refund Recorded & Audit Logged');
-          } catch (err) {
-            showToast('Refund failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      const verPay = t.closest('[data-verify-pay]');
-      if (verPay) {
-        const oid = verPay.dataset.verifyPay;
-        const conf = await showConfirmDialog({
-          title: 'Approve Online Payment',
-          message: 'Confirm you have verified the EasyPaisa/JazzCash transaction in your account.',
-          confirmLabel: 'Mark Paid'
-        });
-        if (!conf.confirmed) return;
-        await withActionLock(`pay_${oid}`, verPay, async () => {
-          try {
-            await verifyOnlinePayment(oid, true);
-            showToast('Payment Verified & Marked PAID');
-          } catch (err) {
-            showToast('Verification failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      const rejPay = t.closest('[data-reject-pay]');
-      if (rejPay) {
-        const oid = rejPay.dataset.rejectPay;
-        const conf = await showConfirmDialog({
-          title: 'Reject Payment Proof',
-          message: 'Order will remain UNPAID until valid payment is received.',
-          confirmLabel: 'Reject Proof',
-          danger: true,
-          requireReason: true
-        });
-        if (!conf.confirmed) return;
-        await withActionLock(`rejpay_${oid}`, rejPay, async () => {
-          try {
-            await verifyOnlinePayment(oid, false, conf.reason);
-            showToast('Payment Proof Rejected & Logged');
-          } catch (err) {
-            showToast('Action failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      const verCod = t.closest('[data-verify-cod]');
-      if (verCod) {
-        const aid = verCod.dataset.verifyCod;
-        const inp = $(`codRecv_${aid}`);
-        const amt = toPkrInt(inp ? inp.value : 0);
-        const conf = await showConfirmDialog({
-          title: 'Verify COD Cash Handover',
-          message: `Confirm physical receipt of ${fmtPkr(amt)} cash from Rider.`,
-          confirmLabel: 'Confirm Receipt'
-        });
-        if (!conf.confirmed) return;
-        await withActionLock(`cod_${aid}`, verCod, async () => {
-          try {
-            await verifyCodAssignment(aid, amt);
-            showToast(`COD ${fmtPkr(amt)} Verified & Audit Logged`);
-          } catch (err) {
-            showToast('COD verification failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      const resSos = t.closest('[data-resolve-sos]');
-      if (resSos) {
-        const sid = resSos.dataset.resolveSos;
-        try {
-          await updateDoc(doc(db, 'riderSOS', sid), { status: 'resolved', resolvedByUid: state.user.uid, resolvedAt: serverTimestamp() });
-          showToast('SOS Alert Resolved');
-        } catch (err) {
-          showToast('Failed to resolve SOS: ' + err.message, true);
-        }
-        return;
-      }
-
-      if (t.id === 'btnAddExpense') {
-        const title = $('expTitle').value.trim();
-        const amountPkr = toPkrInt($('expAmount').value);
-        if (!title || amountPkr <= 0) { showToast('Enter expense description and PKR amount', true); return; }
-        await withActionLock('add_exp', t, async () => {
-          try {
-            const expId = `exp_${Date.now()}`;
-            await setDoc(doc(db, 'expenses', expId), {
-              id: expId,
-              title,
-              amountPkr,
-              recordedByUid: state.user.uid,
-              createdAt: new Date().toISOString(),
-              serverCreatedAt: serverTimestamp()
-            });
-            await logAudit({
-              actionType: 'EXPENSE_RECORDED',
-              targetCollection: 'expenses',
-              targetId: expId,
-              amountPkr: -amountPkr,
-              summary: `Expense recorded: ${title} (${fmtPkr(amountPkr)})`
-            });
-            $('expTitle').value = '';
-            $('expAmount').value = '';
-            showToast('Expense Recorded & Audit Logged');
-          } catch (err) {
-            showToast('Expense save failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      const aiChip = t.closest('[data-ai-cmd]');
-      if (aiChip) { askPersonalAiManager(aiChip.dataset.aiCmd); return; }
-      if (t.id === 'btnRunAiCmd') {
-        const q = $('inpAiCmd').value.trim();
-        $('inpAiCmd').value = '';
-        askPersonalAiManager(q);
-        return;
-      }
-      if (t.id === 'btnConfirmAiAction' && state.pendingAiAction) {
-        const act = state.pendingAiAction;
-        await withActionLock('ai_confirm', t, async () => {
-          try {
-            await executeConfirmedAiAction(act);
-            state.pendingAiAction = null;
-            renderWorkspace();
-            showToast('AI Action Executed & Audit Logged');
-          } catch (err) {
-            showToast('AI execution failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-      if (t.id === 'btnRejectAiAction' && state.pendingAiAction) {
-        const act = state.pendingAiAction;
-        state.pendingAiAction = null;
-        await logAudit({
-          actionType: 'AI_ACTION_REJECTED',
-          targetCollection: 'ai',
-          targetId: act.type,
-          summary: `Admin rejected AI proposed ${act.type} (${act.targetName})`
-        });
-        state.aiChat.push({ role: 'bot', text: `Action rejected by Admin (${act.type}). No changes applied.` });
-        renderWorkspace();
-        return;
-      }
-
-      // Parchi handlers
-      const prevSlip = t.closest('[data-prev-slip]');
-      if (prevSlip) { state.previewSlipType = prevSlip.dataset.prevSlip; renderWorkspace(); return; }
-      const moveSec = t.closest('[data-sec-move]');
-      if (moveSec) {
-        const idx = Number(moveSec.dataset.secIdx), dir = Number(moveSec.dataset.secMove);
-        const arr = state.parchi.sectionOrder;
-        if (arr[idx + dir]) { [arr[idx], arr[idx + dir]] = [arr[idx + dir], arr[idx]]; renderWorkspace(); }
-        return;
-      }
-      if (t.id === 'btnParchiTestPrint') { printViaRawBT(getSampleOrder(), state.previewSlipType); return; }
-      if (t.id === 'btnResetParchi') { state.parchi = structuredClone(DEFAULT_PARCHI); renderWorkspace(); showToast('Parchi Layout Reset'); return; }
-      if (t.id === 'btnSaveParchi') {
-        await withActionLock('save_parchi', t, async () => {
-          try {
-            localStorage.setItem('dera_parchi_layout_v1', JSON.stringify(state.parchi));
-            await setDoc(doc(db, 'restaurantSettings', 'parchiLayout'), { ...state.parchi, updatedAt: serverTimestamp() }, { merge: true });
-            showToast('Parchi Layout Saved!');
-          } catch (err) {
-            showToast('Failed to save parchi: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      // Tables handlers
-      if (t.id === 'btnSeedTables') {
-        const conf = await showConfirmDialog({
-          title: 'Seed Default 10 Dining Tables',
-          message: 'Adds Table 1–10 (Hall & 2nd Floor) using merge without deleting existing tables.',
-          confirmLabel: 'Seed Tables'
-        });
-        if (!conf.confirmed) return;
-        await withActionLock('seed_tables', t, async () => {
-          try {
-            const seeded = Array.from({ length: 10 }, (_, i) => ({
-              id: `table_${i + 1}`, tableId: `table_${i + 1}`, code: `T${i + 1}`,
-              label: `Table ${i + 1}`, name: `Table ${i + 1}`,
-              zone: i < 6 ? 'Hall' : '2nd Floor',
-              capacity: i === 4 || i === 5 ? 6 : 4, seats: i === 4 || i === 5 ? 6 : 4,
-              isActive: true, status: 'available', updatedAt: serverTimestamp()
-            }));
-            for (const tb of seeded) await setDoc(doc(db, 'tables', tb.id), tb, { merge: true });
-            showToast('10 Dining Tables Synced!');
-          } catch (err) {
-            showToast('Seed failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-      if (t.id === 'btnAddDiningTable') {
-        const num = $('newTblNum').value.trim();
-        if (!num) { showToast('Enter table number or name', true); return; }
-        const id = 'table_' + num.toLowerCase().replace(/[^a-z0-9]+/g, '_');
-        const cap = Math.max(1, Math.min(30, Number($('newTblSeats').value) || 4));
-        const label = /^table/i.test(num) ? num : `Table ${num}`;
-        const tb = {
-          id, tableId: id, label, name: label,
-          code: /^\d+$/.test(num) ? `T${num}` : num.toUpperCase().slice(0, 6),
-          zone: $('newTblZone').value, capacity: cap, seats: cap,
-          isActive: true, status: 'available', version: 1, updatedAt: serverTimestamp()
-        };
-        try {
-          await setDoc(doc(db, 'tables', id), tb, { merge: true });
-          showToast(`${tb.label} Added!`);
-        } catch (err) {
-          showToast('Failed to add table: ' + err.message, true);
-        }
-        return;
-      }
-      const relTbl = t.closest('[data-release-table]');
-      if (relTbl) {
-        const tid = relTbl.dataset.releaseTable;
-        const conf = await showConfirmDialog({
-          title: 'Force Release Table',
-          message: `Mark table "${tid}" available? This action is recorded in the Audit Log.`,
-          confirmLabel: 'Release Table',
-          danger: true,
-          requireReason: true
-        });
-        if (!conf.confirmed) return;
-        try {
-          await updateDoc(doc(db, 'tables', tid), { status: 'available', activeOrderId: '', guestCount: 0, updatedAt: serverTimestamp() });
-          await logAudit({ actionType: 'TABLE_RELEASED', targetCollection: 'tables', targetId: tid, summary: `Admin force-released table ${tid}: ${conf.reason}` });
-          showToast('Table Released');
-        } catch (err) {
-          showToast('Release failed: ' + err.message, true);
-        }
-        return;
-      }
-      const delTbl = t.closest('[data-del-table]');
-      if (delTbl) {
-        const tid = delTbl.dataset.delTable;
-        const conf = await showConfirmDialog({
-          title: 'Remove Table',
-          message: `Remove dining table "${tid}"?`,
-          confirmLabel: 'Remove',
-          danger: true
-        });
-        if (!conf.confirmed) return;
-        try {
-          await deleteDoc(doc(db, 'tables', tid));
-          showToast('Table Removed');
-        } catch (err) {
-          showToast('Remove failed: ' + err.message, true);
-        }
-        return;
-      }
-      if (t.id === 'btnSaveSiteUrl') {
-        state.settings.customerWebsiteUrl = $('inpCustSiteUrl').value.trim() || DEFAULT_CUSTOMER_WEBSITE_URL;
-        try {
-          await setDoc(doc(db, 'restaurantSettings', 'default'), { customerWebsiteUrl: state.settings.customerWebsiteUrl, updatedAt: serverTimestamp() }, { merge: true });
-          renderWorkspace();
-          showToast('Website URL Saved!');
-        } catch (err) {
-          showToast('Failed: ' + err.message, true);
-        }
-        return;
-      }
-      const copyQr = t.closest('[data-copy-qr]');
-      if (copyQr) { navigator.clipboard?.writeText(copyQr.dataset.copyQr); showToast('Table QR Link Copied!'); return; }
-      const prSingleQr = t.closest('[data-print-single-qr]');
-      if (prSingleQr) {
-        const tb = state.tables.find((x) => x.id === prSingleQr.dataset.printSingleQr);
-        const baseUrl = (state.settings.customerWebsiteUrl || DEFAULT_CUSTOMER_WEBSITE_URL).replace(/\/+$/, '') + '/';
-        if (!tb) return;
-        const url = `${baseUrl}?tableId=${encodeURIComponent(tb.id)}&orderType=dine_in`;
-        const area = $('printOutputArea');
-        area.innerHTML = `<div style="text-align:center;padding:24px;border:2px solid #000;max-width:320px;margin:20px auto;"><h2>${esc(state.settings.name)}</h2><h3>${esc(tb.label)} (${esc(tb.zone)})</h3><div style="margin:14px auto;display:inline-block;">${getScannableQrHtml(url, 210)}</div><p><strong>Scan Camera to Order (Dine-In)</strong></p></div>`;
-        setTimeout(() => window.print(), 300);
-        return;
-      }
-      if (t.id === 'btnPrintAllQr') {
-        const baseUrl = (state.settings.customerWebsiteUrl || DEFAULT_CUSTOMER_WEBSITE_URL).replace(/\/+$/, '') + '/';
-        const area = $('printOutputArea');
-        area.innerHTML = `<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:16px;">${state.tables.map((tb) => {
-          const url = `${baseUrl}?tableId=${encodeURIComponent(tb.id)}&orderType=dine_in`;
-          return `<div style="text-align:center;padding:14px;border:1px solid #000;"><strong>${esc(state.settings.name)}</strong><h4>${esc(tb.label)} • ${esc(tb.zone)}</h4><div style="margin:8px auto;display:inline-block;">${getScannableQrHtml(url, 150)}</div><small>Scan to Order (Dine-In)</small></div>`;
-        }).join('')}</div>`;
-        setTimeout(() => window.print(), 400);
-        return;
-      }
-
-      // Menu handlers
-      if (t.id === 'btnAddNewCategory') {
-        const catName = $('inpNewCategory').value.trim();
-        if (!catName) return;
-        if (!state.customCategories.includes(catName)) {
-          state.customCategories.push(catName);
-          localStorage.setItem('dera_custom_cats_v1', JSON.stringify(state.customCategories));
-        }
-        renderWorkspace();
-        showToast(`Category "${catName}" Added!`);
-        return;
-      }
-      if (t.id === 'btnAddVarRow') { state.draftVariants.push({ name: '', pricePkr: '' }); renderWorkspace(); return; }
-      const vdel = t.closest('[data-vdel]');
-      if (vdel) { state.draftVariants.splice(Number(vdel.dataset.vdel), 1); renderWorkspace(); return; }
-      const editMenuBtn = t.closest('[data-edit-menu]');
-      if (editMenuBtn) {
-        const item = state.menuItems.find((x) => x.id === editMenuBtn.dataset.editMenu);
-        if (!item) return;
-        state.editingMenuId = item.id;
-        state.draftImageDataUrl = item.imageUrl || '';
-        state.draftVariants = Array.isArray(item.variants) && item.variants.length
-          ? item.variants.map((v) => ({ name: v.name, pricePkr: v.pricePkr }))
-          : [{ name: 'Full', pricePkr: '' }, { name: 'Half', pricePkr: '' }];
-        renderWorkspace();
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-        return;
-      }
-      if (t.id === 'btnCancelEditMenu') {
-        state.editingMenuId = null;
-        state.draftImageDataUrl = '';
-        state.draftVariants = [{ name: 'Full', pricePkr: '' }, { name: 'Half', pricePkr: '' }];
-        renderWorkspace();
-        return;
-      }
-      if (t.id === 'btnSaveMenuItem') {
-        const cat = $('newMenuCat').value;
-        const name = $('newMenuName').value.trim();
-        const dept = $('newMenuDept').value === 'auto' ? classifyFoodSection(name, cat) : $('newMenuDept').value;
-        const price = toPkrInt($('newMenuPrice').value);
-        if (!name || price <= 0) { showToast('Name aur valid Price (PKR) likhein', true); return; }
-        await withActionLock('save_menu', t, async () => {
-          try {
-            const vars = state.draftVariants
-              .filter((v) => v.name.trim() && toPkrInt(v.pricePkr) > 0)
-              .map((v, i) => {
-                const slug = v.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_');
-                const vid = `var_${slug || i}_${i}`;
-                return { variantId: vid, id: vid, name: v.name.trim(), pricePkr: toPkrInt(v.pricePkr), available: true };
-              });
-            const targetId = state.editingMenuId || ('item_' + Date.now());
-            const item = {
-              id: targetId, categoryName: cat, department: dept, kitchenStation: dept, name,
-              description: $('newMenuDesc').value.trim(),
-              pricePkr: price, imageUrl: state.draftImageDataUrl || '',
-              variants: vars, available: true, onlineVisible: true, schemaVersion: SCHEMA_VERSION,
-              updatedAt: serverTimestamp()
-            };
-            await setDoc(doc(db, 'menuItems', targetId), item, { merge: true });
-            state.editingMenuId = null;
-            state.draftImageDataUrl = '';
-            state.draftVariants = [{ name: 'Full', pricePkr: '' }, { name: 'Half', pricePkr: '' }];
-            renderWorkspace();
-            showToast(`${name} Saved to Live Menu!`);
-          } catch (err) {
-            showToast('Menu save failed: ' + err.message, true);
-          }
-        });
-        return;
-      }
-      const togAvail = t.closest('[data-tog-avail]');
-      if (togAvail) {
-        const it = state.menuItems.find((x) => x.id === togAvail.dataset.togAvail);
-        if (it) {
-          try { await updateDoc(doc(db, 'menuItems', it.id), { available: it.available === false, updatedAt: serverTimestamp() }); }
-          catch (err) { showToast('Update failed: ' + err.message, true); }
-        }
-        return;
-      }
-      const delMenu = t.closest('[data-del-menu]');
-      if (delMenu) {
-        const conf = await showConfirmDialog({ title: 'Remove Menu Item', message: 'Remove this item from the live menu?', confirmLabel: 'Remove', danger: true });
-        if (!conf.confirmed) return;
-        try { await deleteDoc(doc(db, 'menuItems', delMenu.dataset.delMenu)); showToast('Item Removed'); }
-        catch (err) { showToast('Delete failed: ' + err.message, true); }
-        return;
-      }
-
-      // Z-Report & Settings handlers
-      if (t.id === 'btnUpdateOpeningCash') {
-        state.openingCashDrawer = toPkrInt($('inpOpeningCash').value);
-        localStorage.setItem('dera_opening_cash_v1', String(state.openingCashDrawer));
-        renderWorkspace();
-        showToast('Opening Cash Updated');
-        return;
-      }
-      if (t.id === 'btnPrintZReportPdf') { generatePdfReport('Daily / Monthly Reconciled Z-Report'); return; }
-      if (t.id === 'btnExportPdfTop') { generatePdfReport('Operations Report'); return; }
-
-      if (t.id === 'btnSaveAllSettings') {
-        await withActionLock('save_settings', t, async () => {
-          try {
-            const pKey = $('setPaperWidth').value;
-            const openT = $('setOpenTime').value || '12:00';
-            const closeT = $('setCloseTime').value || '02:00';
-            const payload = {
-              id: 'default',
-              name: $('setRestName').value.trim() || 'Dera Shanwari',
-              urduName: $('setUrduName').value.trim() || 'دیرہ شنواری',
-              officialWhatsApp: $('setWhatsapp').value.trim(),
-              phone: $('setPhone').value.trim(),
-              address: $('setAddress').value.trim(),
-              openingTime: openT,
-              closingTime: closeT,
-              openingHours: $('setOpenHours').value.trim() || `${formatTime12h(openT)} - ${formatTime12h(closeT)}`,
-              defaultDeliveryFeePkr: toPkrInt($('setDelivFee').value),
-              taxPercent: Math.max(0, Math.min(50, Number($('setTaxPct').value) || 0)),
-              paperWidthPreset: pKey,
-              paperMm: PAPER_PRESETS[pKey].mm,
-              paperChars: PAPER_PRESETS[pKey].chars,
-              printerEngine: $('setPrinterEngine').value,
-              easypaisaNumber: $('setEasyNum').value.trim(),
-              easypaisaTitle: $('setEasyTitle').value.trim(),
-              jazzcashNumber: $('setJazzNum').value.trim(),
-              jazzcashTitle: $('setJazzTitle').value.trim(),
-              dailyClosingTime: $('setDailyClose').value || '02:30',
-              autoPrintWebOrders: $('chkAutoPrintWeb').checked,
-              updatedAt: serverTimestamp()
-            };
-            state.settings = { ...state.settings, ...payload };
-            localStorage.setItem('dera_admin_paper_preset', pKey);
-            localStorage.setItem('dera_admin_paper_mm', String(payload.paperMm));
-            localStorage.setItem('dera_admin_paper_chars', String(payload.paperChars));
-            localStorage.setItem('dera_admin_printer_engine', payload.printerEngine);
-            updateHeaderBranding();
-            await setDoc(doc(db, 'restaurantSettings', 'default'), payload, { merge: true });
-            await logAudit({ actionType: 'SETTINGS_UPDATED', targetCollection: 'restaurantSettings', targetId: 'default', summary: 'Restaurant settings updated' });
-            renderWorkspace();
-            showToast('Settings Saved & Audit Logged!');
-          } catch (err) {
-            showToast('Failed to save settings: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      if (t.id === 'btnSaveGeminiConfig') {
-        state.settings.aiBackendEndpoint = $('setAiEndpoint').value.trim();
-        state.settings.aiModel = $('setGeminiModel').value;
-        localStorage.setItem('dera_ai_backend_url_v2', state.settings.aiBackendEndpoint);
-        localStorage.setItem('dera_gemini_model_v1', state.settings.aiModel);
-        showToast('Protected AI Backend Endpoint Saved!');
-        return;
-      }
-
-      // RBAC handlers
-      if (t.id === 'btnAddRbacAccount') {
-        const uid = $('rbacUid').value.trim();
-        const email = $('rbacEmail').value.trim();
-        const name = $('rbacName').value.trim();
-        const role = $('rbacRole').value;
-        if (!uid || !name) { showToast('Firebase Auth UID aur Display Name dono lazmi hain', true); return; }
-        const permissions = role === 'waiter'
-          ? { canSettleTable: false, canReleaseTable: false }
-          : (role === 'counter' ? { canSettleTable: true, canReleaseTable: true } : {});
-        await withActionLock('rbac_add', t, async () => {
-          try {
-            const col = role === 'admin' ? 'admins' : role === 'rider' ? 'riders' : 'waiters';
-            const docData = role === 'admin'
-              ? { id: uid, uid, email, name, role: 'admin', active: true, blocked: false, updatedAt: serverTimestamp() }
-              : { id: uid, uid, email, name, role, status: 'approved', approvalStatus: 'approved', blocked: false, permissions, updatedAt: serverTimestamp() };
-            await setDoc(doc(db, col, uid), docData, { merge: true });
-            await setDoc(doc(db, 'users', uid), { uid, email, name, displayName: name, role, status: 'active', blocked: false, permissions, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-            await logAccountAudit({ targetUid: uid, action: 'ACCOUNT_CREATED', summary: `Granted ${role} access to ${name} (${uid})`, after: docData });
-            showToast(`${name} Access Granted & Audit Logged!`);
-          } catch (err) {
-            showToast('Failed to grant role: ' + err.message, true);
-          }
-        });
-        return;
-      }
-
-      const wPermBtn = t.closest('[data-toggle-wperm]');
-      if (wPermBtn) {
-        showToast('Policy enforced: Only Counter/Admin can release occupied tables. Promote to Counter in Accounts to grant table release.', true);
-        return;
-      }
-
-      const rbacTog = t.closest('[data-rbac-toggle]');
-      if (rbacTog) {
-        const uid = rbacTog.dataset.rbacToggle, col = rbacTog.dataset.rbacCol, cur = rbacTog.dataset.rbacCur;
-        const nextApproved = cur !== 'approved';
-        const conf = await showConfirmDialog({
-          title: nextApproved ? 'Approve Account' : 'Suspend Account',
-          message: `${nextApproved ? 'Approve' : 'Suspend'} account ${uid} in ${col}?`,
-          confirmLabel: nextApproved ? 'Approve' : 'Suspend',
-          danger: !nextApproved
-        });
-        if (!conf.confirmed) return;
-        try {
-          if (col === 'admins') await updateDoc(doc(db, 'admins', uid), { active: nextApproved, updatedAt: serverTimestamp() });
-          else await updateDoc(doc(db, col, uid), { status: nextApproved ? 'approved' : 'suspended', approvalStatus: nextApproved ? 'approved' : 'suspended', updatedAt: serverTimestamp() });
-          await logAudit({ actionType: nextApproved ? 'ROLE_UPDATED' : 'ROLE_REVOKED', targetCollection: col, targetId: uid, summary: `${col}/${uid} -> ${nextApproved ? 'approved' : 'suspended'}` });
-          showToast(nextApproved ? 'Account Approved' : 'Account Suspended');
-        } catch (err) {
-          showToast('Update failed: ' + err.message, true);
-        }
-        return;
-      }
-
-      const rbacDel = t.closest('[data-rbac-del]');
-      if (rbacDel) {
-        const uid = rbacDel.dataset.rbacDel, col = rbacDel.dataset.rbacCol;
-        const conf = await showConfirmDialog({
-          title: 'Remove Staff/Rider Access',
-          message: `Permanently remove ${col}/${uid} access document?`,
-          confirmLabel: 'Remove',
-          danger: true,
-          requireReason: true
-        });
-        if (!conf.confirmed) return;
-        try {
-          await deleteDoc(doc(db, col, uid));
-          await logAudit({ actionType: 'ROLE_REVOKED', targetCollection: col, targetId: uid, summary: `Removed ${col}/${uid}: ${conf.reason}` });
-          showToast('Account Removed & Audit Logged');
-        } catch (err) {
-          showToast('Remove failed: ' + err.message, true);
-        }
-        return;
-      }
-
-      const insp = t.closest('[data-inspect-order]');
-      if (insp) {
-        const o = state.orders.find((x) => x.id === insp.dataset.inspectOrder);
-        if (!o) return;
-        $('drawerTitle').textContent = `Order #${o.orderNumber}`;
-        $('drawerSub').textContent = `${o.channel} • ${orderTypeDisplayLabel(o.orderType)} • ${o.status.toUpperCase()}`;
-        $('drawerBody').innerHTML = `
-          <div class="receipt-preview-paper">${esc(renderReceiptPreviewText(o, 'customer'))}</div>
-          <div class="action-bar-2" style="margin-top:10px;">
-            <button type="button" class="btn-3d btn-primary-3d" data-rawbt-print="${esc(o.id)}">Print Both (RawBT)</button>
-            <button type="button" class="btn-3d btn-neutral-3d" data-rawbt-kitchen="${esc(o.id)}">Kitchen Parchi</button>
-          </div>`;
-        $('detailDrawerBackdrop').classList.remove('hidden');
-      }
-    });
-
-    $('btnGoogleLogin').addEventListener('click', async () => {
-      $('authErrorBox').classList.add('hidden');
-      const provider = new GoogleAuthProvider();
-      try { await signInWithPopup(auth, provider); }
-      catch (err) {
-        if (err && (err.code === 'auth/popup-blocked' || err.code === 'auth/operation-not-supported-in-this-environment')) {
-          signInWithRedirect(auth, provider).catch((e) => {
-            $('authErrorBox').textContent = e.message || 'Sign-in redirect failed';
-            $('authErrorBox').classList.remove('hidden');
-          });
-        } else {
-          $('authErrorBox').textContent = err.message || 'Google Sign-In failed';
-          $('authErrorBox').classList.remove('hidden');
-        }
-      }
-    });
-
-    $('btnSignOut').addEventListener('click', async () => {
-      stopListeners();
-      try { await signOut(auth); } catch (_) {}
-      $('appShell').classList.add('hidden');
-      $('authGateOverlay').classList.remove('hidden');
-    });
-  }
-
-  function initAuth() {
-    getRedirectResult(auth).catch((err) => {
-      if (err) {
-        $('authErrorBox').textContent = err.message || 'Redirect auth error';
-        $('authErrorBox').classList.remove('hidden');
-      }
-    });
-    onAuthStateChanged(auth, async (user) => {
-      state.user = user || null;
-      if (!user) {
-        stopListeners();
-        state.adminProfile = null;
-        $('appShell').classList.add('hidden');
-        $('authGateOverlay').classList.remove('hidden');
-        return;
-      }
+    // Bind Google Sign-In
+    $('btnGoogleLogin')?.addEventListener('click', async () => {
+      errEl?.classList.add('hidden');
       try {
-        const snap = await getDoc(doc(db, 'admins', user.uid));
-        if (snap.exists() && snap.data().active === true) {
-          state.adminProfile = snap.data();
-          $('sidebarUserName').textContent = snap.data().name || user.displayName || user.email;
-          $('authGateOverlay').classList.add('hidden');
-          $('appShell').classList.remove('hidden');
-          startRealtimeListeners();
-        } else {
-          $('authErrorBox').textContent = 'Access Denied: Your Google account is not an allowlisted active Admin.';
-          $('authErrorBox').classList.remove('hidden');
-          await signOut(auth);
-        }
+        const provider = new fb.authApi.GoogleAuthProvider();
+        await fb.authApi.signInWithPopup(fb.auth, provider);
       } catch (err) {
-        $('authErrorBox').textContent = 'Verification failed: ' + (err.message || 'Permission error');
-        $('authErrorBox').classList.remove('hidden');
+        if (errEl) {
+          errEl.textContent = `Google Sign-In failed: ${err.message || err}`;
+          errEl.classList.remove('hidden');
+        }
       }
     });
-  }
 
-  function init() {
-    updateHeaderBranding();
-    updateSyncBanner();
-    bindEvents();
-    connectFirebaseAsync().then((ok) => {
-      if (ok) initAuth();
+    // Listen to Firebase Auth state (only enters Firebase mode when signed in)
+    fb.authApi.onAuthStateChanged(fb.auth, async (user) => {
+      if (!user || state.runtimeMode === 'local') return;
+      try {
+        const conn = await testFirestoreConnection(fb.db, fb.fs);
+        const { doc, getDoc, setDoc, serverTimestamp } = fb.fs;
+        const adminRef = doc(fb.db, 'admins', user.uid);
+        let snap = await getDoc(adminRef);
+
+        // Fix: auto-bootstrap owner account on a fresh Firebase project
+        if (!snap.exists() && isOwnerBootstrapEmail(user.email)) {
+          await setDoc(adminRef, {
+            uid: user.uid,
+            name: user.displayName || 'Dera Shanwari Owner',
+            email: user.email,
+            role: 'owner',
+            active: true,
+            blocked: false,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          });
+          snap = await getDoc(adminRef);
+        }
+
+        if (!snap.exists() || snap.data()?.blocked) {
+          await fb.authApi.signOut(fb.auth);
+          if (errEl) {
+            errEl.textContent = 'Access denied: this Google account is not registered as an authorized Dera Shanwari Admin.';
+            errEl.classList.remove('hidden');
+          }
+          return;
+        }
+
+        if (!conn.ok && conn.offline) {
+          showToast('Firestore currently offline — serving cached data & queuing writes');
+        }
+        enterWorkspaceShell(user, snap.data(), 'firebase');
+        startFirebaseListeners();
+        await syncCoord.flushNow({ force: false });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `admins/${user.uid}`, fb.auth);
+        if (errEl) {
+          errEl.textContent = `Firebase verification failed: ${err.message || err}. You can still open Local Operational Terminal below.`;
+          errEl.classList.remove('hidden');
+        }
+      }
     });
+  } else {
+    infoEl.textContent = 'Offline / Firebase CDN unreachable — Local Operational Terminal is ready for full offline use.';
+    const gBtn = $('btnGoogleLogin');
+    if (gBtn) gBtn.disabled = true;
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-  else init();
-})();
+  if (autoLocal) {
+    startLocalOperationalMode();
+  }
+}
+
+boot();

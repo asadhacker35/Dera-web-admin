@@ -1,0 +1,5 @@
+{
+  "name": "Dera Shanwari Restaurant",
+  "description": "Production restaurant operations portal for Dera Shanwari featuring real-time order sync, Counter & Waiter POS, Kitchen KDS, Rider COD settlement, JazzCash/Easypaisa proof verification, inventory, thermal printing, and bilingual English/Urdu support.",
+  "requestFramePermissions": []
+}
