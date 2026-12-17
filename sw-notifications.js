@@ -1,5 +1,5 @@
 /* Dera Shanwari Offline-First PWA & Background Notification Service Worker */
-const APP_CACHE_NAME = 'dera-offline-app-v11';
+const APP_CACHE_NAME = 'dera-offline-app-v12';
 const MEDIA_CACHE_NAME = 'dera-media-cache-v4';
 
 function getScopeUrl(relativePath) {

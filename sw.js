@@ -79,11 +79,11 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
   workbox.precacheAndRoute([
   {
     "url": "sw-notifications.js",
-    "revision": "465aaca6f0a80b8b6c9da700af040815"
+    "revision": "aa0f13f115ea1bb3657a20681705c3ed"
   },
   {
     "url": "registerSW.js",
-    "revision": "402b66900e731ca748771b6fc5e7a068"
+    "revision": "0ad51f8e03efc3dfd8916e28040587fb"
   },
   {
     "url": "pwa-maskable-512x512.png",
@@ -99,7 +99,7 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
   },
   {
     "url": "index.html",
-    "revision": "541cfb48dee28f61239518e8d7682984"
+    "revision": "605baf1ed7b3235aa85bdd834b24e3c2"
   },
   {
     "url": "firebase-messaging-sw.js",
@@ -115,15 +115,11 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
   },
   {
     "url": "js/admin.js",
-    "revision": "c53a0cf0792e2cc181a78d3ee6262e59"
+    "revision": "4cc7aeb078e0db2d42774413a4a576fb"
   },
   {
     "url": "css/styles.css",
-    "revision": "c20b226646df833f2fdee50d1ea926f4"
-  },
-  {
-    "url": "css/premium-theme.css",
-    "revision": "35941906815eae6c7818fd9f26f018f4"
+    "revision": "25c67a42f787e2f2c09629e9b88121c7"
   },
   {
     "url": "branding/admin/apple-touch-icon.png",
@@ -149,7 +145,7 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
     "url": "manifest.webmanifest",
     "revision": "d0027b11028e74a9a3199ad1d547b2de"
   }
-], {});
+], { ignoreURLParametersMatching: [/^v$/, /^utm_/, /^fbclid$/] });
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html")));
   workbox.registerRoute(/^https:\/\/fonts\.googleapis\.com\/.*/i, new workbox.CacheFirst({

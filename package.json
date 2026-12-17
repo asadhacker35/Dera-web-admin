@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "node server.js",
+    "dev:vite": "vite",
     "start": "node server.js",
-    "build": "vite build",
-    "lint": "tsc --noEmit && node --check server.js && node --check server.test.mjs",
+    "build": "vite build && node scripts/sync-static.mjs",
+    "lint": "tsc --noEmit && node --check server.js && node --check server.test.mjs && node --check scripts/sync-static.mjs",
     "test": "node --test server.test.mjs && npx --yes tsx --test src/utils/monitoring.test.ts"
   },
   "dependencies": {

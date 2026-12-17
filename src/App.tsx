@@ -95,14 +95,21 @@ export const App: React.FC = () => {
     getRedirectResult(auth).catch((err) => {
       if (err?.message) setAuthError(err.message);
     });
+    const fallbackTimer = window.setTimeout(() => {
+      setAuthReady(true);
+    }, 4000);
     const unsub = onAuthStateChanged(auth, (nextUser) => {
+      window.clearTimeout(fallbackTimer);
       setUser(nextUser);
       if (nextUser) {
         setIsDemoMode(false);
       }
       setAuthReady(true);
     });
-    return unsub;
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      unsub();
+    };
   }, []);
 
   const { data, loading, accessStatus, toast, dismissToast, actions } = useEcosystemData(

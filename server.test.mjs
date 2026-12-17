@@ -44,15 +44,28 @@ test('Express server serves index, static assets, SPA routes, and blocks private
     assert.equal(rootRes.status, 200);
     const rootHtml = await rootRes.text();
     assert.match(rootHtml, /Dera Shanwari Admin/);
+    assert.match(rootHtml, /\.\/js\/admin\.js/);
+    assert.doesNotMatch(rootHtml, /\/src\/main\.tsx/);
+
+    const jsRes = await fetch(`${baseUrl}/js/admin.js`);
+    assert.equal(jsRes.status, 200);
+    assert.match(jsRes.headers.get('content-type') || '', /javascript/);
 
     const cssRes = await fetch(`${baseUrl}/css/styles.css`);
     assert.equal(cssRes.status, 200);
     assert.match(cssRes.headers.get('content-type') || '', /text\/css/);
 
+    const manifestRes = await fetch(`${baseUrl}/manifest.webmanifest`);
+    assert.equal(manifestRes.status, 200);
+    assert.match(manifestRes.headers.get('content-type') || '', /manifest\+json|json/);
+
     const spaRes = await fetch(`${baseUrl}/orders`);
     assert.equal(spaRes.status, 200);
     const spaHtml = await spaRes.text();
     assert.match(spaHtml, /id="root"/);
+
+    const blockedSrc = await fetch(`${baseUrl}/src/main.tsx`);
+    assert.equal(blockedSrc.status, 404);
 
     const blockedPkg = await fetch(`${baseUrl}/package.json`);
     assert.equal(blockedPkg.status, 404);

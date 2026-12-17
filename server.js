@@ -9,6 +9,8 @@ const __dirname = path.dirname(__filename);
 const BLOCKED_TOP_LEVEL = new Set([
   'node_modules',
   'src',
+  'dist',
+  'scripts',
   'server.js',
   'server.test.mjs',
   'package.json',
