@@ -76,58 +76,80 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
    * requests for URLs in the manifest.
    * See https://goo.gl/S9QRab
    */
-  workbox.precacheAndRoute([{
+  workbox.precacheAndRoute([
+  {
     "url": "sw-notifications.js",
     "revision": "465aaca6f0a80b8b6c9da700af040815"
-  }, {
+  },
+  {
     "url": "registerSW.js",
-    "revision": null
-  }, {
+    "revision": "402b66900e731ca748771b6fc5e7a068"
+  },
+  {
     "url": "pwa-maskable-512x512.png",
-    "revision": null
-  }, {
+    "revision": "1a0aca3f3cf93f93676f3cd386d69e0c"
+  },
+  {
     "url": "pwa-512x512.png",
-    "revision": null
-  }, {
+    "revision": "a73745c3740746d0c9dbd3d1a49ddaca"
+  },
+  {
     "url": "pwa-192x192.png",
-    "revision": null
-  }, {
+    "revision": "440e2e78ab842130e34568a05dbd8799"
+  },
+  {
     "url": "index.html",
-    "revision": null
-  }, {
-    "url": "icon.svg",
-    "revision": null
-  }, {
+    "revision": "5746a10447364b1d9aca7b0d0f3f8f8b"
+  },
+  {
     "url": "firebase-messaging-sw.js",
-    "revision": null
-  }, {
+    "revision": "9327b398507f31c1625a572cf451a00f"
+  },
+  {
     "url": "apple-touch-icon.png",
-    "revision": null
-  }, {
+    "revision": "4d2f889994fa1f65d701bd27fff0cc91"
+  },
+  {
+    "url": "favicon.ico",
+    "revision": "ae7fc8b7743cad63321b840d2914d51d"
+  },
+  {
     "url": "js/admin.js",
     "revision": "aaee16d64897fc98ed653e8b63b4a5df"
-  }, {
+  },
+  {
     "url": "css/styles.css",
-    "revision": null
-  }, {
-    "url": "branding/admin/admin-icon-192.png",
-    "revision": "440e2e78ab842130e34568a05dbd8799"
-  }, {
-    "url": "branding/admin/admin-icon-512.png",
-    "revision": "a73745c3740746d0c9dbd3d1a49ddaca"
-  }, {
-    "url": "branding/admin/admin-maskable-512.png",
-    "revision": "1a0aca3f3cf93f93676f3cd386d69e0c"
-  }, {
+    "revision": "c20b226646df833f2fdee50d1ea926f4"
+  },
+  {
+    "url": "css/premium-3d-theme.css",
+    "revision": "619f6d840a5cc3e66e8333f4a765e19c"
+  },
+  {
     "url": "branding/admin/apple-touch-icon.png",
     "revision": "4d2f889994fa1f65d701bd27fff0cc91"
-  }, {
+  },
+  {
+    "url": "branding/admin/admin-icon-192.png",
+    "revision": "440e2e78ab842130e34568a05dbd8799"
+  },
+  {
+    "url": "branding/admin/admin-icon-512.png",
+    "revision": "a73745c3740746d0c9dbd3d1a49ddaca"
+  },
+  {
+    "url": "branding/admin/admin-maskable-512.png",
+    "revision": "1a0aca3f3cf93f93676f3cd386d69e0c"
+  },
+  {
     "url": "branding/admin/favicon.png",
     "revision": "c6381a69b66476aa988f7de853bb00b1"
-  }, {
+  },
+  {
     "url": "manifest.webmanifest",
     "revision": "d0027b11028e74a9a3199ad1d547b2de"
-  }], {});
+  }
+], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html")));
   workbox.registerRoute(/^https:\/\/fonts\.googleapis\.com\/.*/i, new workbox.CacheFirst({
