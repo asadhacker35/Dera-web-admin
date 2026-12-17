@@ -1,189 +1,46 @@
-<!DOCTYPE html>
-<html lang="en" data-theme="light">
+<!doctype html>
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Dera Shanwari Restaurant</title>
-    <meta name="description" content="Production restaurant operations portal for Dera Shanwari featuring real-time order sync, Counter & Waiter POS, Kitchen KDS, Rider COD settlement, JazzCash/Easypaisa proof verification, inventory, thermal printing, and bilingual English/Urdu support." />
-    <meta property="og:title" content="Dera Shanwari Restaurant" />
-    <meta property="og:description" content="Production restaurant operations portal for Dera Shanwari featuring real-time order sync, Counter & Waiter POS, Kitchen KDS, Rider COD settlement, JazzCash/Easypaisa proof verification, inventory, thermal printing, and bilingual English/Urdu support." />
+    <title>Dera Shanwari Admin</title>
+    <meta name="description" content="Restaurant management, POS, KDS, inventory, rider dispatch, and analytics platform for Dera Shanwari Restaurant & Fast Food." />
+    <meta property="og:title" content="Dera Shanwari Admin" />
+    <meta property="og:description" content="Restaurant management, POS, KDS, inventory, rider dispatch, and analytics platform for Dera Shanwari Restaurant & Fast Food." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#FFFFFF" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Dera Admin" />
+    <link rel="apple-touch-icon" href="./branding/admin/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" href="./branding/admin/favicon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+Arabic:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="css/styles.css" />
-    <link rel="stylesheet" href="css/common.css" />
-  </head>
-  <body>
-
-    <!-- AUTHENTICATION & WORKSPACE ENTRY GATE -->
-    <div id="authGateOverlay" class="auth-overlay">
-      <div class="auth-card">
-        <div class="auth-shield">
-          <svg class="ic-xl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-            <path d="m9 12 2 2 4-4"/>
-          </svg>
-        </div>
-        <h1>Dera Shanwari Restaurant</h1>
-        <p class="auth-urdu" dir="rtl">دیرہ شنواری ریسٹورنٹ — آپریشنل ٹرمینل</p>
-        <p class="auth-sub">Sign in with your authorized Owner / Admin Google account for live Firebase sync, or open the offline-resilient Local Operational Terminal.</p>
-
-        <div id="authRuntimeInfo" class="runtime-note">Checking Firebase configuration...</div>
-        <div id="authErrorBox" class="alert-banner danger hidden" role="alert"></div>
-
-        <div class="auth-actions">
-          <button type="button" id="btnGoogleLogin" class="btn-3d btn-primary-3d full-w">
-            <svg class="ic-sm" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M21.35 11.1h-9.18v2.98h5.27c-.23 1.24-.92 2.29-1.96 2.99v2.48h3.17c1.86-1.71 2.93-4.23 2.93-7.22 0-.42-.04-.83-.13-1.23z"/>
-              <path d="M12.17 21c2.65 0 4.88-.88 6.51-2.38l-3.17-2.48c-.88.59-2.01.95-3.34.95-2.57 0-4.74-1.73-5.52-4.06H3.38v2.55A9.82 9.82 0 0 0 12.17 21z"/>
-              <path d="M6.65 13.03a5.9 5.9 0 0 1 0-3.76V6.72H3.38a9.83 9.83 0 0 0 0 8.86l3.27-2.55z"/>
-              <path d="M12.17 5.21c1.44 0 2.74.5 3.76 1.47l2.82-2.82C17.04 2.27 14.82 1.3 12.17 1.3A9.82 9.82 0 0 0 3.38 6.72l3.27 2.55c.78-2.33 2.95-4.06 5.52-4.06z"/>
-            </svg>
-            <span>Sign in with Google</span>
-          </button>
-
-          <button type="button" id="btnEnterLocalMode" class="btn-3d btn-neutral-3d full-w">
-            <span>Open Local Operational Terminal</span>
-          </button>
-        </div>
-
-        <p class="auth-footnote">Local mode persists orders, KDS, COD settlements, inventory, and audit logs locally with zero impact on external production databases.</p>
-      </div>
-    </div>
-
-    <!-- MAIN APPLICATION SHELL -->
-    <div id="appShell" class="app-shell hidden">
-      <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
-
-      <!-- LEFT SIDEBAR NAVIGATION -->
-      <aside id="sidebarDrawer" class="sidebar-3d" aria-label="Primary Navigation">
-        <div class="sidebar-header">
-          <div class="brand-mark-3d" aria-hidden="true">
-            <svg class="ic-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/>
-              <path d="M7 2v20"/>
-              <path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/>
-            </svg>
-          </div>
-          <div class="brand-text">
-            <strong id="sidebarBrandTitle">Dera Shanwari</strong>
-            <span id="sidebarBrandUrdu">دیرہ شنواری</span>
-          </div>
-          <button type="button" id="btnCloseSidebar" class="icon-btn-3d mobile-only" aria-label="Close navigation menu">
-            <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
-        </div>
-
-        <nav id="sidebarNavList" class="sidebar-nav" aria-label="Workspace modules"></nav>
-
-        <div class="sidebar-footer">
-          <div class="user-meta">
-            <strong id="sidebarUserName">Owner</strong>
-            <span id="sidebarUserRole">Super Admin</span>
-          </div>
-          <button type="button" id="btnSignOut" class="btn-3d btn-neutral-3d sm full-w" style="margin-top:8px;">
-            <svg class="ic-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-            <span id="btnSignOutLabel">Sign Out</span>
-          </button>
-        </div>
-      </aside>
-
-      <!-- RIGHT WORKSPACE -->
-      <div class="main-column">
-        <!-- TOP HEADER -->
-        <header class="topbar-3d">
-          <div class="topbar-left">
-            <button type="button" id="btnOpenSidebar" class="icon-btn-3d mobile-only" aria-label="Open navigation menu">
-              <svg class="ic-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
-            </button>
-            <div class="topbar-title-wrap">
-              <div class="title-line">
-                <h1 id="pageTitle">Dashboard</h1>
-              </div>
-              <div class="freshness-line">
-                <span id="syncIndicatorDot" class="sync-dot online" aria-hidden="true"></span>
-                <button type="button" id="btnOpenSyncDrawer" class="sync-inline-btn" aria-label="Inspect sync status and offline queue">
-                  <span id="syncStatusText">Synced</span>
-                </button>
-                <span class="hide-sm" aria-hidden="true">·</span>
-                <span id="storeHoursText" class="hide-sm">12:00 PM - 02:00 AM</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="topbar-right">
-            <button type="button" id="btnQuickNewOrder" class="btn-3d btn-primary-3d sm desktop-only-inline" data-nav="pos">
-              <span>+ New Order</span>
-            </button>
-
-            <button type="button" id="btnToggleLang" class="icon-btn-3d lang-btn" title="Switch English / Urdu" aria-label="Switch language between English and Urdu">
-              <span id="langToggleLabel">اردو</span>
-            </button>
-
-            <button type="button" id="btnTopRawBtTest" class="icon-btn-3d" title="Test Print Receipt" aria-label="Test Print Receipt">
-              <svg class="ic-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
-            </button>
-
-            <button type="button" id="btnToggleTheme" class="icon-btn-3d" title="Switch Light / Dark Theme" aria-label="Switch Light or Dark Theme">
-              <svg class="ic-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-            </button>
-          </div>
-        </header>
-
-        <!-- SYNC / OFFLINE QUEUE / RECONNECT BANNER -->
-        <div id="syncStatusBanner" class="ds-sync-banner hidden" role="status" aria-live="polite"></div>
-
-        <!-- WORKSPACE -->
-        <main id="workspaceContainer" class="workspace"></main>
-
-        <!-- BOTTOM MOBILE NAVIGATION BAR -->
-        <nav id="bottomMobileNav" class="bottom-nav-3d" aria-label="Mobile quick navigation">
-          <button type="button" class="bnav-btn active" data-nav="overview">
-            <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
-            <span>Dashboard</span>
-          </button>
-          <button type="button" class="bnav-btn" data-nav="pos">
-            <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
-            <span>POS</span>
-          </button>
-          <button type="button" class="bnav-btn" data-nav="orders">
-            <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/></svg>
-            <span>Orders</span>
-          </button>
-          <button type="button" class="bnav-btn" data-nav="kitchen">
-            <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-            <span>KDS</span>
-          </button>
-          <button type="button" class="bnav-btn" data-nav="riders">
-            <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/></svg>
-            <span>Riders</span>
-          </button>
-        </nav>
-      </div>
-    </div>
-
-    <!-- SLIDE-OVER DETAIL / SYNC DRAWER -->
-    <div id="detailDrawerBackdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
-      <aside class="detail-drawer-3d">
-        <div class="drawer-head">
-          <div>
-            <h3 id="drawerTitle">Order Detail</h3>
-            <p id="drawerSub" class="muted-sm">Receipt &amp; Print Queue</p>
-          </div>
-          <button type="button" id="btnCloseDrawer" class="icon-btn-3d" aria-label="Close drawer">
-            <svg class="ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
-        </div>
-        <div id="drawerBody" class="drawer-body"></div>
-      </aside>
-    </div>
-
-    <!-- STRICT 1-PAGE PRINT CONTAINER -->
-    <div id="printOutputArea" class="print-only"></div>
-
-    <!-- TOAST NOTIFICATION -->
-    <div id="toastBanner" class="toast-3d hidden" role="status" aria-live="polite"></div>
-
-    <script type="module" src="js/admin.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+Arabic:wght@400;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('dera_theme_mode_v1');
+          var mode = saved === 'dark' ? 'dark' : 'light';
+          if (mode === 'dark') {
+            document.documentElement.classList.add('dark');
+            document.documentElement.dataset.theme = 'dark';
+            document.documentElement.style.colorScheme = 'dark';
+          } else {
+            document.documentElement.classList.remove('dark');
+            document.documentElement.dataset.theme = 'light';
+            document.documentElement.style.colorScheme = 'light';
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="./js/admin.js"></script>
+    <link rel="stylesheet" crossorigin href="./css/styles.css">
+  <link rel="manifest" href="./manifest.webmanifest"><script id="vite-plugin-pwa:register-sw" src="./registerSW.js"></script></head>
+  <body class="bg-[#F5F7FA] text-[#172033] dark:bg-[#0B1120] dark:text-slate-100 antialiased selection:bg-blue-600/15 selection:text-blue-900 dark:selection:bg-blue-500/25 dark:selection:text-blue-200 transition-colors duration-200">
+    <div id="root"></div>
   </body>
 </html>
+
