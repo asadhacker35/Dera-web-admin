@@ -78,7 +78,7 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "sw-notifications.js",
-    "revision": null
+    "revision": "465aaca6f0a80b8b6c9da700af040815"
   }, {
     "url": "registerSW.js",
     "revision": null
@@ -105,7 +105,7 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
     "revision": null
   }, {
     "url": "js/admin.js",
-    "revision": null
+    "revision": "aaee16d64897fc98ed653e8b63b4a5df"
   }, {
     "url": "css/styles.css",
     "revision": null

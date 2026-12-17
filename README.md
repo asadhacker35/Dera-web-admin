@@ -1,42 +1,23 @@
-# Dera Shanwari — Admin Operations Console
+# Dera Shanwari — Admin Portal
 
-Web-based restaurant administration, real-time KDS/order/rider monitoring, RBAC management, financial Z-Report reconciliation, immutable audit log viewer, and server-proxied AI operations assistant.
+Central monitoring, RBAC permissions, KDS, inventory, Khata, financial reporting, and rider dispatch console (`https://asadhacker35.github.io/Dera-web-admin/`).
 
-## Entry Point & Structure
-- `index.html` — Responsive single-page dashboard (viewport zoom enabled, 320px–desktop)
-- `css/common.css`, `css/styles.css` — Shared accessibility/RTL/sync styling + dashboard styles
-- `js/admin.js` — Main Admin controller
-- `js/shared/` — Self-contained shared modules (`firebase-config.js`, `firebase-sdk-loader.js`, `schema.js`, `offline-queue.js`, `ui-helpers.js`)
+## Canonical Firebase Configuration
+- **Project ID:** `gen-lang-client-0720723059`
+- **Firestore Database ID:** `ai-studio-android-derashan-98dceec4-93fc-4e01-84ca-3f9b56493693`
+- **Web App ID:** `1:1062585678016:web:0287b16466c046ec4a1525`
 
-## Roles & Access Control
-- Requires Firebase Auth sign-in with an allowlisted active document in `admins/{uid}` (`active: true`).
-- Hardcoded delete PIN (`1755`) and browser-side Gemini API key storage have been removed.
-- Sensitive AI operations return a confirmation proposal card; nothing executes without explicit Admin confirmation and an append-only `auditEvents` entry.
+## Order Flow Repairs Applied
+- Fixed Counter Offline POS mode trap (`dera_offline_pos_mode_v1`) so signed-in staff connect live Firestore listeners immediately.
+- Fixed Waiter `orders` query filter (`where('orderType', '==', 'dine_in')`) backed by composite index `orders(orderType ASC, createdAt DESC)`.
+- Fixed Waiter `publicOrderTracking` sync on new dine-in orders and Waiter add-on / Rider `delivery_failed` rule compatibility.
+- Updated Workbox precache revisions (`sw.js`) and service worker cache version (`dera-offline-app-v11`).
 
-## Environment & Staging Setup
-- Production Firebase config (`gen-lang-client-0720723059`, named DB `ai-studio-android-derashan-98dceec4-93fc-4e01-84ca-3f9b56493693`) is preserved untouched in `js/shared/firebase-config.js`.
-- **Staging / Emulator**: Append `?env=emulator` or inject `window.__DERA_ENV__ = { mode: 'staging', firebaseConfig: {...}, databaseId: '(default)' }` before loading `js/admin.js`.
-- Server-side AI requires deploying `Shared_Backend` Cloud Function `aiOperationsManager` with Secret Manager secret `GEMINI_API_KEY`.
-
-## Local Preview (No Build Step Required)
+## Local Run & Verification
 ```bash
-npx serve . -l 5001
-# Open http://localhost:5001/?env=emulator
+npm install
+npm run lint
+npm run build
+npm test
+npm start
 ```
-
-## Staging-First Deployment
-1. Copy `.firebaserc.example` to `.firebaserc` and configure your staging project & hosting site.
-2. Deploy `Shared_Backend` rules, indexes, and Cloud Functions to staging first.
-3. Deploy Admin hosting to staging:
-   ```bash
-   firebase use staging
-   firebase deploy --only hosting:admin
-   ```
-4. Validate login, Orders, KDS, Riders, COD verification, Z-Report, Audit Logs, and AI confirmation flow on staging.
-5. **Production Gate**: Never run `firebase deploy` to production until the owner approves the exact target and confirms Firestore export/backup.
-
-## Rollback
-```bash
-firebase hosting:clone <SOURCE_SITE_ID>:<PREVIOUS_VERSION_ID> <TARGET_SITE_ID>:live
-```
-Or restore the untouched original archive from `baseline_original/Admin`.

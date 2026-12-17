@@ -14,6 +14,9 @@ const BLOCKED_TOP_LEVEL = new Set([
   'package-lock.json',
   'metadata.json',
   'README.md',
+  'firestore.rules',
+  'firestore.indexes.json',
+  'firebase-applet-config.json',
 ]);
 
 /**
