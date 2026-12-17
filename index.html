@@ -4,62 +4,49 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Dera Shanwari Admin</title>
-    <meta name="description" content="Restaurant management, POS, KDS, inventory, rider dispatch, and analytics platform for Dera Shanwari Restaurant & Fast Food." />
+    <meta
+      name="description"
+      content="Restaurant management, POS, KDS, inventory, rider dispatch, and analytics platform for Dera Shanwari Restaurant & Fast Food."
+    />
     <meta property="og:title" content="Dera Shanwari Admin" />
-    <meta property="og:description" content="Restaurant management, POS, KDS, inventory, rider dispatch, and analytics platform for Dera Shanwari Restaurant & Fast Food." />
+    <meta
+      property="og:description"
+      content="Restaurant management, POS, KDS, inventory, rider dispatch, and analytics platform for Dera Shanwari Restaurant & Fast Food."
+    />
     <meta property="og:type" content="website" />
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#FFFFFF" />
-    <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-    <meta name="apple-mobile-web-app-title" content="Dera Admin" />
-    <link rel="apple-touch-icon" href="./branding/admin/apple-touch-icon.png?v=20261217b" />
-    <link rel="icon" type="image/png" href="./branding/admin/favicon.png?v=20261217b" />
-    <link rel="shortcut icon" href="./favicon.ico?v=20261217b" />
-    <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
-    <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin />
-    <link rel="preconnect" href="https://botline-media.s3.ap-southeast-1.amazonaws.com" crossorigin />
+    <meta name="theme-color" content="#F8FAFC" />
+    <link rel="apple-touch-icon" href="./branding/admin/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" href="./branding/admin/favicon.png" />
+    <link rel="shortcut icon" href="./favicon.ico" />
+    <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+Arabic:wght@400;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" onload="this.onload=null;this.rel='stylesheet'" />
-    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+Arabic:wght@400;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" /></noscript>
-    <link rel="modulepreload" href="./js/admin.js" fetchpriority="high" />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+Arabic:wght@400;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+    />
     <script>
       (function () {
         try {
-          var saved = localStorage.getItem('dera_theme_mode_v1');
-          var mode = saved === 'dark' ? 'dark' : 'light';
-          if (mode === 'dark') {
+          var saved = localStorage.getItem('dera_theme_mode_v2');
+          if (saved === 'dark') {
             document.documentElement.classList.add('dark');
-            document.documentElement.dataset.theme = 'dark';
             document.documentElement.style.colorScheme = 'dark';
           } else {
             document.documentElement.classList.remove('dark');
-            document.documentElement.dataset.theme = 'light';
             document.documentElement.style.colorScheme = 'light';
+          }
+          var lang = localStorage.getItem('dera_lang_v2');
+          if (lang === 'ur') {
+            document.documentElement.dir = 'rtl';
+            document.documentElement.lang = 'ur';
           }
         } catch (e) {}
       })();
     </script>
-    <link rel="stylesheet" crossorigin href="./css/styles.css" />
-    <link rel="stylesheet" href="./css/premium-theme.css?v=20261217b" />
-    <script type="module" crossorigin src="./js/admin.js"></script>
-    <link rel="manifest" href="./manifest.webmanifest?v=20261217b" />
-    <script id="vite-plugin-pwa:register-sw" defer src="./registerSW.js"></script>
   </head>
-  <body class="bg-[#F5F7FA] text-[#172033] dark:bg-[#0B1120] dark:text-slate-100 antialiased selection:bg-blue-600/15 selection:text-blue-900 dark:selection:bg-blue-500/25 dark:selection:text-blue-200 transition-colors duration-200">
-    <div id="root"><style>
-      .ds-boot{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif}
-      .ds-box{max-width:340px;width:100%;padding:24px;border-radius:20px;background:#fff;border:1px solid #E2E8F0;text-align:center;color:#0F172A;box-shadow:0 10px 26px -12px rgba(15,23,42,.12)}
-      .ds-ico{width:52px;height:52px;border-radius:14px;margin:0 auto 12px;object-fit:cover}
-      .ds-t{font-weight:700;font-size:15px;margin-bottom:4px}
-      .ds-s{font-size:12px;color:#475569;margin-bottom:14px}
-      .ds-bar{height:4px;border-radius:999px;background:#E2E8F0;overflow:hidden}
-      .ds-bar>i{display:block;width:45%;height:100%;border-radius:999px;background:#2563EB}
-      html.dark .ds-box{background:#131B2E;border-color:rgba(148,163,184,.22);color:#F8FAFC}
-      html.dark .ds-s{color:#CBD5E1}
-      html.dark .ds-bar{background:#1E293B}
-    </style><div class="ds-boot" aria-busy="true"><div class="ds-box"><img class="ds-ico" src="./branding/admin/admin-icon-192.png" alt="" width="52" height="52"/><div class="ds-t">Dera Shanwari Admin</div><div class="ds-s">Syncing live orders, dishes & reports...</div><div class="ds-bar"><i></i></div></div></div></div>
+  <body class="bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B1120] dark:text-slate-100 antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

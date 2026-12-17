@@ -6,11 +6,23 @@
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "node -e \"import('node:fs').then(fs => { for (const f of ['index.html', 'js/admin.js', 'css/styles.css', 'server.js']) { if (!fs.existsSync(f)) throw new Error('Missing required asset: ' + f); } console.log('Build check passed: static bundle ready.'); })\"",
-    "lint": "node --check server.js && node --check server.test.mjs",
-    "test": "node --test server.test.mjs"
+    "build": "vite build",
+    "lint": "tsc --noEmit && node --check server.js && node --check server.test.mjs",
+    "test": "node --test server.test.mjs && npx --yes tsx --test src/utils/monitoring.test.ts"
   },
   "dependencies": {
-    "express": "^5.3.0"
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "express": "^5.3.0",
+    "firebase": "^13.5.1",
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4"
   }
 }

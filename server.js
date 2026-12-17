@@ -8,10 +8,13 @@ const __dirname = path.dirname(__filename);
 
 const BLOCKED_TOP_LEVEL = new Set([
   'node_modules',
+  'src',
   'server.js',
   'server.test.mjs',
   'package.json',
   'package-lock.json',
+  'tsconfig.json',
+  'vite.config.ts',
   'metadata.json',
   'README.md',
   'firestore.rules',
@@ -52,7 +55,9 @@ export function hasFileExtension(urlPath) {
 
 export function createApp(rootDir = __dirname) {
   const app = express();
-  const indexHtmlPath = path.join(rootDir, 'index.html');
+  const distDir = path.join(rootDir, 'dist');
+  const distIndexPath = path.join(distDir, 'index.html');
+  const rootIndexPath = path.join(rootDir, 'index.html');
 
   app.disable('x-powered-by');
 
@@ -68,10 +73,24 @@ export function createApp(rootDir = __dirname) {
     next();
   });
 
+  if (fs.existsSync(distDir)) {
+    app.use(
+      express.static(distDir, {
+        dotfiles: 'ignore',
+        index: 'index.html',
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('.webmanifest')) {
+            res.type('application/manifest+json');
+          }
+        },
+      }),
+    );
+  }
+
   app.use(
     express.static(rootDir, {
       dotfiles: 'ignore',
-      index: 'index.html',
+      index: fs.existsSync(distIndexPath) ? false : 'index.html',
       setHeaders(res, filePath) {
         if (filePath.endsWith('.webmanifest')) {
           res.type('application/manifest+json');
@@ -90,11 +109,12 @@ export function createApp(rootDir = __dirname) {
       res.status(404).type('text/plain').send('Not Found');
       return;
     }
-    if (!fs.existsSync(indexHtmlPath)) {
+    const targetIndex = fs.existsSync(distIndexPath) ? distIndexPath : rootIndexPath;
+    if (!fs.existsSync(targetIndex)) {
       res.status(500).type('text/plain').send('Missing index.html');
       return;
     }
-    res.sendFile(indexHtmlPath);
+    res.sendFile(targetIndex);
   });
 
   return app;
